@@ -83,7 +83,6 @@ def test_refresh_state_temporal_offset_round_trip(tmp_path: Path) -> None:
     assert loaded.temporal_offset == 3
 
 
-
 # --- orchestrator with temporal_offset ---------------------------------
 
 
@@ -286,6 +285,7 @@ user_dir = "{user_state}"
     )
 
     from trinity import paths
+
     monkeypatch.setattr(paths, "config_file", lambda: config_path)
     monkeypatch.setattr(paths, "manifest_file", lambda: tmp_path / "manifest.jsonl")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -293,6 +293,7 @@ user_dir = "{user_state}"
     runner = CliRunner()
     result = runner.invoke(main, ["cycle", "--offset", "2"])
     from trinity.cli import CLIError
+
     assert isinstance(result.exception, CLIError)
     assert result.exception.status == 2
     assert "does not support temporal cycling" in str(result.exception)

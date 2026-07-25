@@ -854,6 +854,7 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
         ) from exc
 
     from trinity.providers import get_provider_options_schema, make_plugin_manager
+
     pm = make_plugin_manager()
     schema = get_provider_options_schema(pm, cfg.surface.source.provider)
     if schema is None or "index" not in schema.model_fields:
