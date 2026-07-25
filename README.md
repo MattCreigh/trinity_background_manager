@@ -431,16 +431,44 @@ The patcher detects whether the clock is inside a layout (`ColumnLayout`,
 QML (`Layout.alignment` vs `anchors`). Existing dynamic bindings (`visible`,
 `opacity`) are always preserved.
 
+The injected properties are wrapped in
+`// @trinity:clock-position:start` / `:end` marker comments, so re-applying
+replaces the block rather than appending a second copy, and setting
+`enabled = false` removes it on the next `apply`.
+
+**Not every clock is repositionable.** When the vendor QML already
+positions the clock on an axis you are targeting — Plasma 6.7's
+`LockScreenUi.qml` anchors its clock with
+`anchors.horizontalCenter` — trinity declines and says so:
+
+```text
+QML clock 'plasma_lockscreen_ui': clock_position: skipped — 'clock' is
+already positioned by the vendor with anchors.horizontalCenter, and a
+second anchor on the same axis is a Qt error.
+```
+
+This is deliberate. A second anchor on the same axis is a duplicate
+binding, which makes the QML engine refuse to load the component and
+drops the lock screen to the built-in blue locker. Declining is the
+safe outcome; the rest of the apply is unaffected.
+
 ### Reversibility
 
 Every write is recorded in an append-only JSONL manifest with content hashes
 and pre-image snapshots. `trinity restore` replays inverse operations
 newest-first. Design principles throughout:
 
-- **No shell scripts** — 100% Python with a full test suite.
-- **Atomic I/O** — temp-then-replace with `fsync`.
+- **No shell scripts in the apply path** — 100% Python with a full test
+  suite. (The one generated shell script is the optional NetworkManager
+  dispatcher installed by `--wake-network`.)
+- **Atomic I/O** — temp-then-replace with `fsync`, preserving the
+  destination's mode.
 - **Idempotent** — re-running produces the same state, no duplicates.
-- **Reversible** — every write is tracked.
+  Every QML edit is delimited by marker comments so a re-patch replaces
+  the previous one; `tests/test_realqml.py` asserts this against the
+  vendor QML installed on the host, not only synthetic fixtures.
+- **Reversible** — every write is tracked, and a restore puts back the
+  original owner and mode as well as the original bytes.
 
 ---
 

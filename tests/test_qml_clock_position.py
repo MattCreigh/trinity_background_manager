@@ -314,3 +314,172 @@ def test_apply_clock_position_no_alignment_no_coords() -> None:
     )
     assert result == qml
     assert "no alignment" in msg
+
+
+# --- Regression tests for B1 -------------------------------------------
+#
+# The clock patcher shipped in 0.3.1 injected its lines after the first
+# line *containing* the substring "id: <clock_id>", with no marker and no
+# dedupe. On the shipped LockScreenUi.qml that matched `id: clockShadow`
+# nineteen lines before `id: clock`, and every apply appended another
+# copy of the binding. These tests pin each of those failures.
+
+_LAYOUT_QML = """\
+import QtQuick
+import QtQuick.Layouts
+ColumnLayout {
+    id: root
+    Text {
+        id: clock
+        text: "12:00"
+    }
+}
+"""
+
+_INDEPENDENT_QML = """\
+import QtQuick
+Item {
+    id: root
+    Text {
+        id: clock
+        text: "12:00"
+    }
+}
+"""
+
+_TOP_RIGHT = ClockPosition(enabled=True, alignment="top_right")
+
+
+def test_clock_position_idempotent() -> None:
+    """Re-applying must replace the block, never append a second copy.
+
+    A duplicate binding on the same property makes the QML engine refuse
+    to load the component, which is the silent fall-back-to-the-blue-
+    locker failure the whole patching layer exists to avoid.
+    """
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    first, _ = apply_clock_position_tokens(_LAYOUT_QML, "clock", _TOP_RIGHT)
+    second, _ = apply_clock_position_tokens(first, "clock", _TOP_RIGHT)
+    third, _ = apply_clock_position_tokens(second, "clock", _TOP_RIGHT)
+
+    assert first == second == third
+    assert first.count("Layout.alignment") == 1
+
+
+def test_clock_position_ignores_id_prefix_collision() -> None:
+    """`id: clockShadow` must not satisfy a request for `clock`."""
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    qml = """\
+import QtQuick
+Item {
+    DropShadow {
+        id: clockShadow
+        source: clock
+    }
+    Text {
+        id: clock
+        text: "12:00"
+    }
+}
+"""
+    out, msg = apply_clock_position_tokens(qml, "clock", _TOP_RIGHT)
+
+    assert "applied" in msg
+    lines = out.splitlines()
+    marker = next(i for i, ln in enumerate(lines) if "clock-position:start" in ln)
+    assert "id: clock" in lines[marker - 1]
+    assert "clockShadow" not in lines[marker - 1]
+
+
+def test_clock_position_refuses_conflicting_axis_anchor() -> None:
+    """An element the vendor already anchors on an axis is left alone."""
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    qml = """\
+import QtQuick
+Item {
+    Clock {
+        id: clock
+        anchors.horizontalCenter: parent.horizontalCenter
+    }
+}
+"""
+    out, msg = apply_clock_position_tokens(qml, "clock", _TOP_RIGHT)
+
+    assert out == qml, "must not touch a clock it cannot safely reposition"
+    assert "anchors.horizontalCenter" in msg
+    assert "skipped" in msg
+
+
+def test_clock_position_allows_free_axis() -> None:
+    """A horizontal-only vendor anchor still permits a horizontal request
+    to be refused, but a purely vertical element accepts a vertical one."""
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    qml = """\
+import QtQuick
+Item {
+    Clock {
+        id: clock
+        anchors.top: parent.top
+    }
+}
+"""
+    out, msg = apply_clock_position_tokens(
+        qml, "clock", ClockPosition(enabled=True, alignment="left")
+    )
+    assert "applied" in msg
+    assert "anchors.left: parent.left" in out
+
+
+def test_clock_position_preserves_indentation() -> None:
+    """Injected lines match their siblings, not a hardcoded 8 spaces."""
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    qml = """\
+import QtQuick
+Item {
+    Item {
+        Item {
+            Clock {
+                id: clock
+            }
+        }
+    }
+}
+"""
+    out, _ = apply_clock_position_tokens(qml, "clock", _TOP_RIGHT)
+    injected = [ln for ln in out.splitlines() if "anchors.top" in ln]
+    assert injected == ["                anchors.top: parent.top"]
+
+
+def test_clock_position_is_drift_neutral() -> None:
+    """A clock-patched file must not read as vendor drift.
+
+    Without this the *next* apply reports DRIFT, refuses to patch, and
+    drops a timestamped backup into a system directory on every run.
+    """
+    from trinity.theme.drift import normalize_managed_values, strip_sentinels
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    patched, _ = apply_clock_position_tokens(_LAYOUT_QML, "clock", _TOP_RIGHT)
+
+    assert normalize_managed_values(
+        strip_sentinels(patched)
+    ) == normalize_managed_values(strip_sentinels(_LAYOUT_QML))
+
+
+def test_clock_position_disable_removes_previous_block() -> None:
+    """Turning the feature off reverts the edit on the next apply."""
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    patched, _ = apply_clock_position_tokens(_INDEPENDENT_QML, "clock", _TOP_RIGHT)
+    assert patched != _INDEPENDENT_QML
+
+    reverted, msg = apply_clock_position_tokens(
+        patched, "clock", ClockPosition(enabled=False)
+    )
+    assert reverted == _INDEPENDENT_QML
+    assert "removed previous block" in msg

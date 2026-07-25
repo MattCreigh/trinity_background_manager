@@ -705,51 +705,147 @@ def _alignment_to_qml_anchors(alignment: str) -> str:
     return "\n        ".join(parts)
 
 
+# Delimiters wrapping the injected clock-position lines. Unlike the
+# trailing ``/* @trinity:start */`` sentinel block (which *records* the
+# font-token rewrite), the clock patch is an *insertion*, so it needs
+# markers at the injection site: they make the edit idempotent (a
+# re-patch replaces the block instead of appending a second copy) and
+# let the drift detector strip it before hashing.
+CLOCK_BLOCK_START = "// @trinity:clock-position:start"
+CLOCK_BLOCK_END = "// @trinity:clock-position:end"
+
+_CLOCK_BLOCK_RE = re.compile(
+    r"[ \t]*"
+    + re.escape(CLOCK_BLOCK_START)
+    + r"\n.*?"
+    + r"[ \t]*"
+    + re.escape(CLOCK_BLOCK_END)
+    + r"\n?",
+    re.DOTALL,
+)
+
+# Anchors already present on the target element that make an injected
+# anchor illegal. Qt refuses to combine them:
+#   "Cannot specify left, right, and horizontalCenter anchors at the
+#    same time" / "...if an item is anchored to fill".
+# They are grouped per axis because a clock anchored horizontally can
+# still legally take a vertical anchor and vice versa. Resetting one
+# declaratively is not an option — a second `anchors.x:` binding on the
+# same element is a duplicate binding, which is the very corruption the
+# qmllint gate now rejects — so a genuine clash is reported, not patched.
+_ANCHOR_CONFLICTS: dict[str, tuple[str, ...]] = {
+    "both": ("anchors.fill", "anchors.centerIn"),
+    "horizontal": ("anchors.left", "anchors.right", "anchors.horizontalCenter"),
+    "vertical": ("anchors.top", "anchors.bottom", "anchors.verticalCenter"),
+}
+
+
+def _anchor_axes(anchor_lines: list[str]) -> set[str]:
+    """Which axes a set of generated ``anchors.*`` lines binds."""
+    axes: set[str] = set()
+    for line in anchor_lines:
+        prop = line.split(":", 1)[0].strip()
+        if prop in ("anchors.centerIn", "anchors.fill"):
+            axes.update(("horizontal", "vertical"))
+        for axis in ("horizontal", "vertical"):
+            if prop in _ANCHOR_CONFLICTS[axis]:
+                axes.add(axis)
+    return axes
+
+
+def _anchor_conflict(enclosing: str, anchor_lines: list[str]) -> str | None:
+    """Return the pre-existing anchor that blocks ``anchor_lines``, if any."""
+    for existing in _ANCHOR_CONFLICTS["both"]:
+        if existing in enclosing:
+            return existing
+    for axis in _anchor_axes(anchor_lines):
+        for existing in _ANCHOR_CONFLICTS[axis]:
+            if existing in enclosing:
+                return existing
+    return None
+
+
+def strip_clock_position_block(text: str) -> str:
+    """Remove the injected clock-position block, if present.
+
+    Called both by :func:`apply_clock_position_tokens` (so re-applying
+    replaces rather than appends) and by
+    :func:`trinity.theme.drift.normalize_managed_values` (so a
+    clock-patched file does not read as vendor drift).
+    """
+    return _CLOCK_BLOCK_RE.sub("", text)
+
+
+def _clock_id_pattern(clock_id: str) -> re.Pattern[str]:
+    """Match an ``id: <clock_id>`` declaration, and nothing longer.
+
+    The previous implementation used ``f"id: {clock_id}" in line``, a
+    substring test. The shipped ``LockScreenUi.qml`` declares
+    ``id: clockShadow`` nineteen lines before ``id: clock``, so with
+    ``clock_id = "clock"`` the patch landed in the drop shadow — which
+    already carries ``anchors.fill``, making the injected anchors a
+    hard Qt error. The lookarounds pin the match to the whole token.
+    """
+    return re.compile(rf"(?<![\w.]) id \s*:\s* {re.escape(clock_id)} (?![\w.])", re.X)
+
+
+def _find_clock_id_line(lines: list[str], clock_id: str) -> int | None:
+    """Index of the line declaring ``id: <clock_id>``, or ``None``."""
+    pattern = _clock_id_pattern(clock_id)
+    for i, line in enumerate(lines):
+        if pattern.search(line):
+            return i
+    return None
+
+
+def _enclosing_block_lines(lines: list[str], idx: int) -> tuple[int, int] | None:
+    """Line span ``(open, close)`` of the QML block containing ``idx``.
+
+    ``open`` carries the block's opening brace, ``close`` its match.
+    Returns ``None`` when the braces do not balance, so callers degrade
+    to "unknown" rather than acting on a bad span.
+    """
+    depth = 0
+    start: int | None = None
+    for i in range(idx, -1, -1):
+        depth += lines[i].count("}")
+        depth -= lines[i].count("{")
+        if depth < 0:
+            start = i
+            break
+    if start is None:
+        return None
+    depth = 0
+    for j in range(start, len(lines)):
+        depth += lines[j].count("{")
+        depth -= lines[j].count("}")
+        if depth == 0 and j > start:
+            return start, j
+    return None
+
+
 def _detect_clock_container(text: str, clock_id: str) -> str | None:
-    """Detect if the clock item is inside a layout container.
+    """Return the layout type enclosing the clock item, or ``None``.
 
-    Returns the container type name (e.g. "ColumnLayout") or None if
-    the clock is an independent Item/Rectangle.
-
-    The heuristic examines the lines preceding the clock declaration
-    for a layout container opening brace that has not been closed yet
-    at the point where the clock item is declared.
+    Resolves the clock element's own block, then that block's parent,
+    and reports the parent's type when it is one of
+    :data:`_LAYOUT_TYPES`. A layout-managed item must be positioned with
+    ``Layout.alignment``; anchors are ignored (and warned about) by Qt's
+    layout engine.
     """
     lines = text.splitlines()
-    clock_decl = f"id: {clock_id}"
-    clock_line_idx = None
-    for i, line in enumerate(lines):
-        if clock_decl in line:
-            clock_line_idx = i
-            break
-
-    if clock_line_idx is None:
+    idx = _find_clock_id_line(lines, clock_id)
+    if idx is None:
         return None
-
-    # Walk backward from the clock declaration, tracking brace depth.
-    # We need to find the *enclosing block* of the block that contains
-    # the clock.  When depth crosses -1 we found the clock's parent
-    # block opener; when it crosses -2 we found the grandparent (the
-    # layout container we're looking for).
-    depth = 0
-    for i in range(clock_line_idx - 1, -1, -1):
-        line = lines[i]
-        opens = line.count("{")
-        closes = line.count("}")
-        depth += closes
-        depth -= opens
-
-        # depth < 0 means we found an enclosing block opener.
-        # The first one (depth=-1) is the clock's parent (e.g. Text {}).
-        # The second one (depth=-2) is the grandparent (e.g. ColumnLayout {}).
-        if depth < 0:
-            for layout_type in _LAYOUT_TYPES:
-                if layout_type in line:
-                    return layout_type
-            # If this is the first opener and it's not a layout,
-            # keep going to check the next level up.
-            if depth < -1:
-                return None
+    own = _enclosing_block_lines(lines, idx)
+    if own is None or own[0] == 0:
+        return None
+    parent = _enclosing_block_lines(lines, own[0] - 1)
+    if parent is None:
+        return None
+    for layout_type in _LAYOUT_TYPES:
+        if layout_type in lines[parent[0]]:
+            return layout_type
     return None
 
 
@@ -760,59 +856,85 @@ def apply_clock_position_tokens(
 ) -> tuple[str, str]:
     """Apply clock position overrides to QML text.
 
-    Returns ``(patched_text, message)``. When ``position.enabled`` is
-    False, returns the text unchanged.
+    Returns ``(patched_text, message)``.
 
-    The function detects whether the clock is inside a layout container
-    (ColumnLayout, RowLayout, GridLayout, Flow) or an independent
-    Item/Rectangle and generates appropriate QML:
+    The injected properties are wrapped in
+    :data:`CLOCK_BLOCK_START`/:data:`CLOCK_BLOCK_END` marker comments, so
+    the operation is **idempotent**: any pre-existing block is removed
+    before the new one is inserted. Disabling the feature and re-running
+    removes the block outright.
 
-    - Layout-managed clocks: ``Layout.alignment: Qt.Align<Direction>``
-    - Independent clocks: ``anchors.<side>: parent.<side>`` or
-      ``anchors.centerIn: parent``
-    - Explicit coordinates (x, y): only applied to independent clocks
+    Strategy selection:
+
+    - Layout-managed clocks get ``Layout.alignment: Qt.Align<Direction>``.
+    - Independent items get explicit ``x``/``y`` when both are set,
+      otherwise ``anchors.<side>: parent.<side>``.
+    - An element already anchored with ``anchors.fill`` or
+      ``anchors.centerIn`` is left alone: adding a second anchor to it is
+      a Qt error, not a layout tweak.
     """
+    # Always start from a clean base so a re-patch replaces rather than
+    # appends, and so disabling the feature reverts the edit.
+    base = strip_clock_position_block(text)
     if not position.enabled:
-        return text, "clock_position: disabled (no-op)"
+        if base != text:
+            return base, "clock_position: disabled (removed previous block)"
+        return base, "clock_position: disabled (no-op)"
 
-    container = _detect_clock_container(text, clock_id)
+    lines = base.splitlines(keepends=True)
+    idx = _find_clock_id_line(lines, clock_id)
+    if idx is None:
+        return base, f"clock_position: clock id {clock_id!r} not found"
 
-    lines_to_inject: list[str] = []
+    container = _detect_clock_container(base, clock_id)
+
+    # Indent to match the ``id:`` declaration's siblings. When the id
+    # shares its line with the element's opening brace
+    # (``Text { id: clock``) the declaration sits at the element's own
+    # indent, so step in one level.
+    id_line = lines[idx]
+    indent = id_line[: len(id_line) - len(id_line.lstrip())]
+    if "{" in id_line.split("id")[0]:
+        indent += "    "
+
+    properties: list[str] = []
     if container is not None:
-        # Layout-managed: use Layout.alignment
         if position.alignment is not None:
-            qml_align = _alignment_to_qml_layout(position.alignment)
-            lines_to_inject.append(f"        Layout.alignment: {qml_align}")
-    else:
-        # Independent item: use anchors or coordinates
-        if position.x is not None and position.y is not None:
-            lines_to_inject.append(f"        x: {position.x}")
-            lines_to_inject.append(f"        y: {position.y}")
-        elif position.alignment is not None:
-            anchor_lines = _alignment_to_qml_anchors(position.alignment)
-            for line in anchor_lines.split("\n"):
-                lines_to_inject.append(f"        {line}")
+            properties.append(
+                f"Layout.alignment: {_alignment_to_qml_layout(position.alignment)}"
+            )
+    elif position.x is not None and position.y is not None:
+        properties.append(f"x: {position.x}")
+        properties.append(f"y: {position.y}")
+    elif position.alignment is not None:
+        anchor_lines = _alignment_to_qml_anchors(position.alignment).split("\n")
+        block = _enclosing_block_lines(lines, idx)
+        if block is not None:
+            enclosing = "".join(lines[block[0] : block[1] + 1])
+            conflict = _anchor_conflict(enclosing, anchor_lines)
+            if conflict is not None:
+                return (
+                    base,
+                    f"clock_position: skipped — {clock_id!r} is already "
+                    f"positioned by the vendor with {conflict}, and a second "
+                    f"anchor on the same axis is a Qt error. This clock is "
+                    f"not repositionable on this Plasma version.",
+                )
+        properties.extend(anchor_lines)
 
-    if not lines_to_inject:
-        return text, "clock_position: no alignment or coordinates set"
+    if not properties:
+        return base, "clock_position: no alignment or coordinates set"
 
-    # Find the clock item's opening line (the line with the clock's id)
-    # and inject the alignment/anchor lines right after the id line.
-    clock_decl = f"id: {clock_id}"
-    lines = text.splitlines(keepends=True)
-    injected = False
-    new_lines: list[str] = []
-    for line in lines:
-        new_lines.append(line)
-        if not injected and clock_decl in line:
-            for inj_line in lines_to_inject:
-                new_lines.append(inj_line + "\n")
-            injected = True
+    injected = [f"{indent}{CLOCK_BLOCK_START}\n"]
+    injected += [f"{indent}{prop.strip()}\n" for prop in properties]
+    injected.append(f"{indent}{CLOCK_BLOCK_END}\n")
 
-    if not injected:
-        return text, f"clock_position: clock id {clock_id!r} not found"
+    # Guarantee the id line ends in a newline so the block starts cleanly
+    # even when the clock declaration is the last line of the document.
+    if not lines[idx].endswith("\n"):
+        lines[idx] += "\n"
 
-    result = "".join(new_lines)
+    result = "".join(lines[: idx + 1] + injected + lines[idx + 1 :])
     container_info = f"in {container}" if container else "as independent item"
     return result, f"clock_position: applied ({container_info})"
 

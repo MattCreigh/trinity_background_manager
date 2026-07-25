@@ -130,13 +130,24 @@ def qmllint_available() -> str | None:
     return _qmllint_path if isinstance(_qmllint_path, str) else None
 
 
+# Warning categories that qmllint reports without failing, but which
+# mean a *trinity patch* corrupted the file. Qt 6's qmllint exits 0 for
+# every warning — the vendor QML itself produces dozens of `unqualified`
+# and `import` warnings — so a bare returncode check is not a sufficient
+# gate. A duplicate binding is the signature of a non-idempotent patch
+# and makes the QML engine refuse to load the component at runtime,
+# which is precisely the "silent fallback to the blue locker" failure
+# this gate exists to prevent.
+_FATAL_WARNING_CATEGORIES = ("duplicate-property-binding",)
+
+
 @dataclass(frozen=True)
 class QmlLintResult:
     """Outcome of a single ``qmllint`` invocation.
 
-    ``ok`` is True iff the linter exited 0 (no errors, no warnings).
-    ``stdout`` / ``stderr`` are the captured streams, useful in
-    error messages.
+    ``ok`` is True iff the linter exited 0 *and* reported none of
+    :data:`_FATAL_WARNING_CATEGORIES`. ``stdout`` / ``stderr`` are the
+    captured streams, useful in error messages.
     """
 
     ok: bool
@@ -188,8 +199,24 @@ def lint_file(path: Path) -> QmlLintResult:
             stderr=f"qmllint failed to start: {exc}",
             timed_out=False,
         )
-    ok = proc.returncode == 0
-    return QmlLintResult(ok=ok, stdout=proc.stdout, stderr=proc.stderr, timed_out=False)
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    fatal = next((c for c in _FATAL_WARNING_CATEGORIES if c in combined), None)
+    if fatal is not None:
+        return QmlLintResult(
+            ok=False,
+            stdout=proc.stdout,
+            stderr=(
+                f"qmllint reported [{fatal}] on {path}; a trinity patch has "
+                f"corrupted this file\n{proc.stderr}"
+            ),
+            timed_out=False,
+        )
+    return QmlLintResult(
+        ok=proc.returncode == 0,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        timed_out=False,
+    )
 
 
 __all__ = [

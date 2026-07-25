@@ -75,6 +75,11 @@ norecursedirs = ["tests/canary", ".hypothesis"]
 markers = [
   "integration: requires a real Plasma session (skipped if no DISPLAY/WAYLAND_DISPLAY)",
   "canary: requires upstream QML files; run via the Upstream Canary workflow",
+  # Patchers are exercised against the *installed* vendor QML, not only
+  # synthetic fixtures. Synthetic-only tests are what let the clock
+  # patcher ship matching `id: clockShadow` instead of `id: clock`.
+  # Skipped automatically when the vendor file is absent (CI, containers).
+  "realqml: runs against the vendor QML installed on this host",
 ]
 
 [tool.coverage.run]
