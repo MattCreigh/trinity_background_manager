@@ -113,41 +113,114 @@ def test_restore_unwrites_to_previous_bytes(tmp_path: Path) -> None:
     assert target.read_bytes() == b"ORIGINAL"
 
 
-def test_restore_sets_mode_and_owner(
+def test_restore_is_ownership_neutral_when_owner_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """manifest.restore restores files with 0644 mode and ownership under sudo."""
+    """A restore of an already user-owned file issues no chown at all."""
     log = tmp_path / "manifest.jsonl"
     snaps = tmp_path / "snaps"
     m = manifest.Manifest(log)
 
     target = tmp_path / "thing.bin"
     target.write_bytes(b"ORIGINAL")
+    target.chmod(0o644)
     manifest.write_tracked(m, target, b"FIRST", snapshots_dir=snaps)
 
-    # Set fake SUDO_UID and SUDO_GID
     monkeypatch.setenv("SUDO_UID", "1000")
     monkeypatch.setenv("SUDO_GID", "1000")
 
-    # Mock os.chown to capture the calls
-    chown_calls = []
-
-    def fake_chown(path, uid, gid):
-        chown_calls.append((path, uid, gid))
-
-    monkeypatch.setattr(os, "chown", fake_chown)
+    chown_calls: list[tuple[object, int, int]] = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chown_calls.append((p, u, g)))
 
     count = manifest.restore(m)
     assert count == 1
     assert target.read_bytes() == b"ORIGINAL"
+    assert target.stat().st_mode & 0o777 == 0o644
+    # The file already belongs to the right user; nothing to hand back.
+    assert chown_calls == []
 
-    # Verify mode is 0644
-    mode = target.stat().st_mode & 0o777
-    assert mode == 0o644
 
-    # Verify chown was called with correct invoking user IDs
+def test_restore_preserves_original_mode(tmp_path: Path) -> None:
+    """A 0600 file stays 0600 — restore must not widen permissions.
+
+    The previous implementation hardcoded ``mode=0o644``, silently
+    widening every restored file.
+    """
+    log = tmp_path / "manifest.jsonl"
+    snaps = tmp_path / "snaps"
+    m = manifest.Manifest(log)
+
+    target = tmp_path / "secret.bin"
+    target.write_bytes(b"ORIGINAL")
+    target.chmod(0o600)
+    manifest.write_tracked(m, target, b"FIRST", snapshots_dir=snaps)
+
+    manifest.restore(m)
+    assert target.read_bytes() == b"ORIGINAL"
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_restore_reinstates_root_owner_for_system_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: a root-owned system file is restored to root, never to $SUDO_UID.
+
+    ``/etc/sddm.conf.d/trinity.conf`` is read by the SDDM daemon as root.
+    Handing it to an unprivileged user is a local privilege-escalation
+    path, which is exactly what the previous blanket chown-to-$SUDO_UID
+    did on every restore.
+    """
+    log = tmp_path / "manifest.jsonl"
+    m = manifest.Manifest(log)
+
+    sysfile = tmp_path / "etc" / "sddm.conf.d" / "trinity.conf"
+    sysfile.parent.mkdir(parents=True)
+    sysfile.write_text("[Theme]\nCurrent=breeze\n")
+    manifest.write_tracked(m, sysfile, b"[Theme]\nCurrent=trinity-breeze\n")
+
+    # Pretend the file was root-owned before trinity touched it, and that
+    # we are running under `sudo trinity restore` as uid 1000's session.
+    monkeypatch.setattr(
+        manifest, "_stat_owner_mode", lambda p: (0, 0, 0o644) if p == sysfile else None
+    )
+    monkeypatch.setattr(manifest.paths, "invoking_user_uid_gid", lambda: (1000, 1000))
+    monkeypatch.setattr(manifest.paths, "invoking_user_home", lambda: tmp_path / "home")
+
+    chown_calls: list[tuple[object, int, int]] = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chown_calls.append((p, u, g)))
+
+    manifest.restore(m)
+
     assert len(chown_calls) == 1
-    assert chown_calls[0] == (target, 1000, 1000)
+    path, uid, gid = chown_calls[0]
+    assert (uid, gid) == (0, 0), "system file must go back to root, not $SUDO_UID"
+    assert Path(str(path)) == sysfile
+
+
+def test_restore_adopts_invoking_user_only_inside_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that vanished before the restore is adopted only under $HOME."""
+    home = tmp_path / "home" / "matt"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(manifest.paths, "invoking_user_uid_gid", lambda: (1000, 1000))
+    monkeypatch.setattr(manifest.paths, "invoking_user_home", lambda: home)
+
+    chown_calls: list[tuple[object, int, int]] = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chown_calls.append((p, u, g)))
+
+    inside = home / ".local" / "state" / "trinity" / "manifest.jsonl"
+    inside.parent.mkdir(parents=True)
+    inside.write_bytes(b"x")
+    manifest._adopt_invoking_user(inside)
+    assert chown_calls == [(inside, 1000, 1000)]
+
+    chown_calls.clear()
+    outside = tmp_path / "usr" / "share" / "sddm" / "themes" / "breeze" / "Login.qml"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(b"x")
+    manifest._adopt_invoking_user(outside)
+    assert chown_calls == [], "must not adopt a path outside the invoking user's home"
 
 
 def test_restore_handles_entry_where_target_did_not_exist(tmp_path: Path) -> None:
