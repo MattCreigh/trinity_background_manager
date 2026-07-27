@@ -193,7 +193,6 @@ class Manifest:
 
 
 def snapshot_previous_bytes(
-    manifest: Manifest,
     target: Path,
     snapshots_dir: Path | None = None,
 ) -> tuple[str | None, str | None]:
@@ -225,7 +224,7 @@ def write_tracked(
     snapshots_dir: Path | None = None,
 ) -> ManifestEntry:
     """Atomic write that also records the operation in the manifest."""
-    prev_sha, prev_snap = snapshot_previous_bytes(manifest, target, snapshots_dir)
+    prev_sha, prev_snap = snapshot_previous_bytes(target, snapshots_dir)
     from trinity.atomic import atomic_write_bytes
 
     atomic_write_bytes(target, data, mode=mode)

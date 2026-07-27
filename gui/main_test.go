@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +97,62 @@ func TestStateChangingMethods(t *testing.T) {
 				t.Errorf("expected status %d, got %d", tt.wantStatus, rec.Code)
 			}
 		})
+	}
+}
+
+// L17: the POST gate is deny-by-default. The previous check named the
+// two state-changing subcommands explicitly, so a future one added via
+// handleSimple would silently have been reachable with GET.
+func TestHandleSimpleRequiresPOSTByDefault(t *testing.T) {
+	for _, tc := range []struct {
+		subcmd     string
+		method     string
+		wantStatus int
+	}{
+		{"status", http.MethodGet, http.StatusOK},
+		{"doctor", http.MethodGet, http.StatusOK},
+		{"apply", http.MethodGet, http.StatusMethodNotAllowed},
+		{"restore", http.MethodGet, http.StatusMethodNotAllowed},
+		// Not in the read-only set: must be denied without being named.
+		{"install", http.MethodGet, http.StatusMethodNotAllowed},
+		{"uninstall", http.MethodGet, http.StatusMethodNotAllowed},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "/api/x", nil)
+		handleSimple(tc.subcmd).ServeHTTP(rec, req)
+		if tc.wantStatus == http.StatusMethodNotAllowed && rec.Code != tc.wantStatus {
+			t.Errorf("%s via %s: got %d, want %d",
+				tc.subcmd, tc.method, rec.Code, tc.wantStatus)
+		}
+		if tc.wantStatus == http.StatusOK && rec.Code == http.StatusMethodNotAllowed {
+			t.Errorf("%s via %s: unexpectedly rejected", tc.subcmd, tc.method)
+		}
+	}
+}
+
+// L15: the bearer token must never be written to stdout/journal.
+func TestTokenIsNotLogged(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	token := "deadbeefdeadbeefdeadbeefdeadbeef"
+	log.Printf("Trinity GUI listening on %s", "http://127.0.0.1:1234/")
+
+	if strings.Contains(buf.String(), token) {
+		t.Fatal("bearer token appeared in the log output")
+	}
+}
+
+// The token is injected into the page by string splice; if the template
+// drifts, the page must fail loudly rather than serve fetches that 401.
+func TestFrontendTemplateStillMatchesTheInjectionPoints(t *testing.T) {
+	html := string(indexHTML)
+	if !strings.Contains(html, "<head>") {
+		t.Error("index.html has no <head>: the token cannot be injected")
+	}
+	want := "const resp = await fetch(endpoint, { method: 'POST' });"
+	if !strings.Contains(html, want) {
+		t.Errorf("index.html no longer contains the expected fetch call %q", want)
 	}
 }

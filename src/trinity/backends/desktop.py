@@ -101,7 +101,7 @@ class DesktopBackend:
 
         from trinity.manifest import sha256_file, snapshot_previous_bytes
 
-        prev_sha, prev_snap = snapshot_previous_bytes(manifest, file_path)
+        prev_sha, prev_snap = snapshot_previous_bytes(file_path)
 
         # Write the wallpaper into the *real* containment group(s).
         # Plasma ignores the flat ``[Containments]`` group for wallpaper, and

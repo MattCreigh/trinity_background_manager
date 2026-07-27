@@ -133,9 +133,19 @@ def _to_toml(data: Any, prefix: str = "") -> str:
 
 
 def _toml_literal(value: Any) -> str:
+    # bool before int: bool is a subclass of int in Python, and `True`
+    # must render as `true`, not `1`.
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        return repr(value)
+    if isinstance(value, float):
+        # repr() renders these as `inf` / `nan`, which tomllib refuses to
+        # read back — dump_config would emit a config that load_config
+        # then rejects. A non-finite wallpaper option is nonsense anyway,
+        # so fail at the write with a clear message.
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"cannot serialise non-finite float to TOML: {value!r}")
         return repr(value)
     if isinstance(value, str):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"')

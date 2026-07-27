@@ -482,10 +482,21 @@ All network providers share one hardened HTTP layer (`providers/builtin/_http.py
           ∧ redirects ≤ 5  ∧  |metadata| ≤ 5 MiB  ∧  |image| ≤ 50 MiB
 ```
 
+The size caps are enforced **while streaming** — the transfer is aborted
+the moment the threshold is passed, so a chunked response that declares no
+`Content-Length` cannot allocate without bound.
+
+Credential-bearing headers (`Authorization`, `Cookie`, `X-Api-Key`, …) are
+sent only to the metadata endpoint you configured. They are stripped from
+the image request, because the image URL comes *out of* the metadata
+document — forwarding them would let whoever controls that document choose
+where your API key gets sent.
+
 - Feed XML is parsed with **defusedxml**: entity expansion (billion laughs), external entities (XXE), and DTD retrieval are rejected outright.
 - Every downloaded image is **decoded and re-encoded with Pillow** before use — invalid files are rejected and metadata (EXIF) is stripped.
 - The `file` provider only reads from allow-listed roots (`~/Pictures`, `~/Wallpapers`, the system wallpaper dirs, `$TRINITY_SHARED_DIR`).
-- The systemd service runs sandboxed (`ProtectSystem=strict`, `PrivateTmp`, seccomp filters, restricted address families).
+- The systemd service runs sandboxed (`ProtectSystem=strict`, `PrivateTmp`, seccomp filters, restricted address families). `ProtectHome=` is deliberately **not** set: it is a no-op for user units on the target platform, and were it effective it would make `/run/user` read-only and break the session-bus connection the live wallpaper apply depends on.
+- `trinity restore` is ownership- and permission-neutral. It puts back each file's original owner and mode, so reverting under `sudo` never hands an unprivileged user a file that SDDM reads as root.
 - Third-party providers are a supply-chain surface: they run as your user. Only install ones you trust.
 
 ---
@@ -595,13 +606,27 @@ PR process.
 ## 🖥️ Optional GUI
 
 A minimal Go-based GUI is available in `gui/`. It wraps trinity CLI
-commands via a local HTTP server (no external dependencies, no Electron).
+commands via a loopback HTTP server and renders them in a native
+WebKitGTK window (no Electron), falling back to the system browser on a
+headless session.
 
 ```bash
 cd gui
-go build -o trinity-gui .
-./trinity-gui          # opens browser to local server
+make build            # not `go build` — see below
+./trinity-gui         # native window; --help style flags are not used
+
+make install          # ~/.local/bin + a KDE .desktop launcher
 ```
+
+Build dependencies: `golang-go`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`,
+`pkg-config`. Use `make build` rather than a bare `go build`: KDE Neon and
+Ubuntu 24.04 ship only `webkit2gtk-4.1` while `webview_go`'s cgo directive
+asks for `4.0`, so the Makefile puts the shim in `gui/packaging/pkgconfig`
+on `PKG_CONFIG_PATH`.
+
+The API is loopback-only and requires a per-process bearer token, which is
+injected into the page and never logged. `/api/*` validates the `Host`
+header and requires POST for anything that changes state.
 
 See [gui/README.md](gui/README.md) for details.
 

@@ -10,8 +10,8 @@ The provider expects these options:
 - ``index``: day offset (default ``0``).
 - ``timeout``: per-request timeout in seconds (default 30).
 
-Downloads are streamed and capped at ``_MAX_IMAGE_BYTES`` (50 MiB) to
-prevent an unbounded download from filling memory/disk.
+Downloads stream through :mod:`trinity.providers.builtin._http`, which
+enforces the HTTPS/SSRF rules and aborts once the 50 MiB cap is passed.
 """
 
 from __future__ import annotations
@@ -24,11 +24,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from trinity.providers import FetchedImage, ProviderError
 
 _METADATA_URL = "https://www.bing.com/HPImageArchive.aspx"
-# Maximum image download size. Bing POTD JPEGs are ~1-2 MiB; 50 MiB is a
-# generous ceiling that still prevents an unbounded/malicious response
-# from exhausting memory.
-_MAX_IMAGE_BYTES = 50 * 1024 * 1024
-
 # Defaults used when fetch() is called directly (not via the schema-validated
 # pipeline). The schema in BingOptions is the source of truth for validation;
 # these are just the no-args defaults so direct tests work.

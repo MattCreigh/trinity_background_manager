@@ -85,10 +85,8 @@ def test_snapshot_previous_bytes_returns_none_none_when_missing(
 ) -> None:
     """The helper's signature is tuple[str | None, str | None]; a missing
     target must yield (None, None), not (None, '')."""
-    log = tmp_path / "manifest.jsonl"
-    m = manifest.Manifest(log)
     prev_sha, prev_snap = manifest.snapshot_previous_bytes(
-        m, tmp_path / "does_not_exist", snapshots_dir=tmp_path / "snaps"
+        tmp_path / "does_not_exist", snapshots_dir=tmp_path / "snaps"
     )
     assert prev_sha is None
     assert prev_snap is None

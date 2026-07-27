@@ -16,7 +16,7 @@ from trinity.providers import (
     list_providers,
     make_plugin_manager,
 )
-from trinity.providers.builtin import bing, file, solid
+from trinity.providers.builtin import _http, bing, file, solid
 from trinity.schema import Source, SourceOptions
 
 
@@ -381,7 +381,7 @@ def test_bing_rejects_non_numeric_options() -> None:
 def test_bing_rejects_oversize_via_content_length(
     respx_mock: respx.router.MockRouter,
 ) -> None:
-    """If Content-Length exceeds _MAX_IMAGE_BYTES, raise ProviderError."""
+    """If Content-Length exceeds the image cap, raise ProviderError."""
     respx_mock.get(bing._METADATA_URL).mock(
         return_value=httpx.Response(
             200,
@@ -394,7 +394,7 @@ def test_bing_rejects_oversize_via_content_length(
             content=b"\x00" * 1024,
             headers={
                 "content-type": "image/jpeg",
-                "content-length": str(bing._MAX_IMAGE_BYTES + 1),
+                "content-length": str(_http._MAX_IMAGE_BYTES + 1),
             },
         )
     )
@@ -405,10 +405,9 @@ def test_bing_rejects_oversize_via_content_length(
 def test_bing_rejects_oversize_while_streaming(
     respx_mock: respx.router.MockRouter,
 ) -> None:
-    """If the actual streamed bytes exceed _MAX_IMAGE_BYTES (no usable
-    Content-Length), raise ProviderError mid-stream."""
+    """If the streamed bytes exceed the image cap, raise mid-stream."""
     # Build a body larger than the cap so iter_bytes accumulates past it.
-    big_body = b"\x00" * (bing._MAX_IMAGE_BYTES + 1024)
+    big_body = b"\x00" * (_http._MAX_IMAGE_BYTES + 1024)
     respx_mock.get(bing._METADATA_URL).mock(
         return_value=httpx.Response(
             200,

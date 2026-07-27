@@ -61,7 +61,13 @@ def _run_fc_cache(target: Path) -> bool:
         return False
     import subprocess
 
-    subprocess.run([fc_cache, "-f", str(target)], check=False, timeout=120.0)
+    try:
+        subprocess.run([fc_cache, "-f", str(target)], check=False, timeout=120.0)
+    except (subprocess.SubprocessError, OSError):
+        # The font is already copied into place; a failed cache refresh
+        # just delays fontconfig noticing it. TimeoutExpired is not an
+        # OSError, so letting it escape surfaced as "unexpected error".
+        return False
     return True
 
 
@@ -131,5 +137,9 @@ def is_installed(family: str = "Inter") -> bool:
     resolved_families = [
         f.strip().lower() for f in out.stdout.strip().split(",") if f.strip()
     ]
-    wanted = family.strip().split()[0].lower()
-    return bool(resolved_families) and wanted in resolved_families
+    # Compare whole family names. Taking `family.split()[0]` (an earlier
+    # attempt at avoiding a substring match) meant "DejaVu Sans" was
+    # searched for as "dejavu" and never matched its own resolved name,
+    # so every multi-word family reported "not installed".
+    wanted = family.strip().lower()
+    return wanted in resolved_families

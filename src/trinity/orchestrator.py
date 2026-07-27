@@ -40,6 +40,15 @@ _LOCKSCREEN_QML_NAMES = frozenset(
 )
 
 
+class _Unset:
+    """Sentinel for "the attribute was not present at all".
+
+    ``None`` cannot serve here: it is PIL's documented value for
+    *disabling* the decompression-bomb check, so ``verify_image`` must be
+    able to tell "unset" from "explicitly disabled" when restoring it.
+    """
+
+
 @contextmanager
 def _noop_lock() -> Any:
     """No-op context manager for dry runs (no lock needed)."""
@@ -308,7 +317,7 @@ def verify_image(data: bytes) -> bytes:
     """
     import warnings
 
-    orig_max_pixels = getattr(Image, "MAX_IMAGE_PIXELS", None)
+    orig_max_pixels: int | None | _Unset = getattr(Image, "MAX_IMAGE_PIXELS", _Unset())
     Image.MAX_IMAGE_PIXELS = 50_000_000  # 50M pixels ≈ 50 MP ceiling
     try:
         with warnings.catch_warnings():
@@ -338,7 +347,10 @@ def verify_image(data: bytes) -> bytes:
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ProviderError(f"downloaded data is not a valid image: {exc}") from exc
     finally:
-        if orig_max_pixels is not None:
+        # `MAX_IMAGE_PIXELS = None` is PIL's documented way to *disable*
+        # the bomb check, so "is not None" was not a valid "was it set?"
+        # test: a caller who had disabled it got 50M left behind forever.
+        if not isinstance(orig_max_pixels, _Unset):
             Image.MAX_IMAGE_PIXELS = orig_max_pixels
 
 
@@ -781,9 +793,19 @@ def apply_to_surfaces(
                     "sddm theme fork: dry-run (simulate fork directory removal)"
                 )
     elif dry_run:
+        from trinity.backends import login as login_backend
         from trinity.backends import sddm_fork
 
+        # Under plasmalogin the SDDM fork is inert, and the block above
+        # already said so. Planning to patch a file inside a fork we just
+        # declared skipped made the dry run contradict itself.
+        plasmalogin = login_backend.is_plasmalogin_active()
         for name, vendor_path in extract.DEFAULT_TARGETS:
+            if name == "sddm_login" and plasmalogin:
+                plan.append(
+                    "QML sddm_login: skipped (plasmalogin is the active greeter)"
+                )
+                continue
             path = (
                 sddm_fork.FORK_THEME_DIR / vendor_path.name
                 if (name == "sddm_login" and expanded.surface.theme_tokens.enabled)

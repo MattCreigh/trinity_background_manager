@@ -91,14 +91,44 @@ def templates_dir() -> Path:
 def shared_wallpapers_dir() -> Path:
     """Return the plasmalogin-visible shared wallpaper directory.
 
-    Override at runtime with ``$TRINITY_SHARED_DIR``. Default is
-    ``/usr/local/share/wallpapers`` which matches the
-    plasmalogin-readable location used by the existing setup.
+    Resolution order, highest first:
+
+    1. ``$TRINITY_SHARED_DIR`` (runtime override, used by the tests).
+    2. ``[surface.behaviour] shared_dir`` from the user's config.
+    3. ``/usr/local/share/wallpapers``, the plasmalogin-readable default.
+
+    (2) used to be missing, so ``install`` created — and ``doctor``
+    reported on — a directory that ``apply`` would never write to
+    whenever the user had configured a different ``shared_dir``.
+    ``doctor`` cheerfully printed ``[ok] shared dir writable:
+    /usr/local/share/wallpapers`` about a path with nothing in it.
     """
     override = os.environ.get("TRINITY_SHARED_DIR")
     if override:
         return Path(override)
+    configured = _configured_shared_dir()
+    if configured is not None:
+        return configured
     return Path("/usr/local/share/wallpapers")
+
+
+def _configured_shared_dir() -> Path | None:
+    """``surface.behaviour.shared_dir`` from the config, if readable.
+
+    Best-effort by design: every caller has a sensible default, and a
+    malformed config must not stop ``doctor`` from reporting the rest of
+    the install (``config validate`` is the command that explains the
+    parse error).
+    """
+    if not config_file().exists():
+        return None
+    try:
+        from trinity.config import expand_behaviour_paths, load_config
+
+        expanded = expand_behaviour_paths(load_config(None))
+        return Path(expanded.surface.behaviour.shared_dir)
+    except Exception:
+        return None
 
 
 def shared_wallpaper() -> Path | None:

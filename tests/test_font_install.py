@@ -70,3 +70,47 @@ def test_bundled_font_is_shipped() -> None:
     assert found is not None
     assert found.name == "Inter-Regular.ttf"
     assert found.is_file()
+
+
+def test_is_installed_matches_multi_word_families(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L6: `family.split()[0]` never matched a multi-word family.
+
+    "DejaVu Sans" was searched for as "dejavu" and compared against the
+    resolved name "dejavu sans", so every multi-word family reported as
+    not installed — a spurious warning in apply, status and doctor.
+    """
+    import subprocess
+
+    from trinity.theme import font_install
+
+    monkeypatch.setattr(font_install.shutil, "which", lambda _n: "/usr/bin/fc-match")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            args=(), returncode=0, stdout="DejaVu Sans", stderr=""
+        ),
+    )
+
+    assert font_install.is_installed("DejaVu Sans") is True
+    # A family that merely shares a prefix must still not match.
+    assert font_install.is_installed("DejaVu") is False
+
+
+def test_fc_cache_timeout_does_not_escape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L7: TimeoutExpired is not an OSError, and cli.install only catches
+    OSError — a hung fc-cache surfaced as "unexpected error"."""
+    import subprocess
+
+    from trinity.theme import font_install
+
+    monkeypatch.setattr(font_install.shutil, "which", lambda _n: "/usr/bin/fc-cache")
+
+    def boom(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd="fc-cache", timeout=120.0)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+
+    assert font_install._run_fc_cache(Path("/tmp")) is False

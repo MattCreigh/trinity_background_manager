@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -187,19 +186,6 @@ class LoginBackend(Backend):
             new_text.encode("utf-8"),
             mode=0o644,
         )
-
-
-def _set_key(text: str, line_re: re.Pattern[str], key: str, value: str) -> str:
-    """Set ``key=value`` in a theme.conf-style INI text.
-
-    If the key already exists, replace its value via ``line_re``; otherwise
-    append ``key=value`` (with the managed-by-trinity comment) on a new
-    line. Preserves all other lines.
-    """
-    if line_re.search(text):
-        return line_re.sub(rf"\g<1>{value}", text)
-    sep = "" if text.endswith("\n") else "\n"
-    return f"{text}{sep}{_DEFAULT_COMMENT}\n{key}={value}\n"
 
 
 def _can_write(path: Path) -> bool:

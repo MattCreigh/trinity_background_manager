@@ -58,3 +58,14 @@ gui/trinity-gui
 /dist/
 *.deb
 plasma-*
+
+# CMake/ECM artifacts from building vendor sources in-tree
+CMakeCache.txt
+CMakeFiles/
+ecm_uninstall.cmake
+prefix.sh
+cmake_install.cmake
+
+# Vendor source trees and tarballs unpacked here for reference
+*.orig.tar.xz
+*.dsc

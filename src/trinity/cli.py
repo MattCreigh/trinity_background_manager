@@ -174,7 +174,7 @@ def _install_excepthook() -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=None,
     help="Path to config file (default: ~/.config/trinity/config.toml).",
 )
@@ -291,7 +291,6 @@ def apply(
     if (
         not dry_run
         and applied_something
-        and not any("login wallpaper updated" in line for line in plan)
         and not any("login" in line.lower() for line in plan)
     ):
         click.echo(
@@ -440,7 +439,7 @@ def config() -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def config_show(config_path: Path | None) -> None:
@@ -455,7 +454,7 @@ def config_show(config_path: Path | None) -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def config_validate(config_path: Path | None) -> None:
@@ -609,12 +608,19 @@ def provider_info(name: str) -> None:
             schema_cls = get_provider_options_schema(pm, name)
             if schema_cls is not None:
                 click.echo("options:")
+                from pydantic_core import PydanticUndefined
+
                 for field_name, field in schema_cls.model_fields.items():
                     type_name = getattr(
                         field.annotation, "__name__", str(field.annotation)
                     )
+                    # A required field's default is PydanticUndefined, not
+                    # None — testing "is not None" printed the sentinel's
+                    # repr to the user instead of "(required)".
                     default = (
-                        field.default if field.default is not None else "(required)"
+                        "(required)"
+                        if field.is_required() or field.default is PydanticUndefined
+                        else field.default
                     )
                     desc = field.description or ""
                     click.echo(
@@ -786,8 +792,11 @@ def migrate_from_shell(dry_run: bool) -> None:
         surface=Surface(
             source=Source(
                 provider="bing",
-                options=SourceOptions.model_construct(
-                    mkt="en-US", resolution="1920x1080"
+                # model_validate, not model_construct: writing a
+                # starter config that its own loader would reject is the
+                # opposite of helpful for a migration command.
+                options=SourceOptions.model_validate(
+                    {"mkt": "en-US", "resolution": "1920x1080"}
                 ),
             ),
             fonts=Fonts(),
@@ -819,7 +828,7 @@ def migrate_from_shell(dry_run: bool) -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
