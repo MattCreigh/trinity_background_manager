@@ -864,8 +864,13 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
             status=EXIT_USAGE,
         )
 
-    # Determine the target offset.
-    user_dir = Path(cfg.surface.behaviour.user_dir).expanduser()
+    # Determine the target offset. Resolve user_dir the same way `apply`
+    # does (expand_behaviour_paths, not a bare expanduser) so a `$VAR` in
+    # the path points at the same directory for both commands.
+    from trinity.config import expand_behaviour_paths
+
+    expanded = expand_behaviour_paths(cfg)
+    user_dir = Path(expanded.surface.behaviour.user_dir)
     state_file = user_dir / STATE_FILENAME
     prior_state = load(state_file)
     current_offset = prior_state.temporal_offset if prior_state else 0
@@ -877,18 +882,23 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
     click.echo(f"cycle: offset {target_offset} (was {current_offset})")
 
     from trinity.backends.base import BackendError
+    from trinity.orchestrator import _apply_lock, _noop_lock
     from trinity.providers import ProviderError
 
     manifest = Manifest()
-    try:
-        plan = apply_to_surfaces(
-            cfg,
-            manifest=manifest,
-            dry_run=dry_run,
-            temporal_offset=target_offset,
-        )
-    except (ProviderError, BackendError) as exc:
-        raise CLIError(str(exc)) from exc
+    # Same inter-process lock `apply` takes: a manual cycle can otherwise
+    # interleave manifest and shared-file writes with the hourly timer.
+    lock_cm = _apply_lock(user_dir) if not dry_run else _noop_lock()
+    with lock_cm:
+        try:
+            plan = apply_to_surfaces(
+                cfg,
+                manifest=manifest,
+                dry_run=dry_run,
+                temporal_offset=target_offset,
+            )
+        except (ProviderError, BackendError) as exc:
+            raise CLIError(str(exc)) from exc
     for line in plan:
         click.echo(line)
 
@@ -1064,6 +1074,25 @@ def uninstall(yes: bool) -> None:
     if removed:
         # Forget the deleted units so systemd doesn't keep stale state.
         systemd.systemctl("daemon-reload")
+
+    # The --wake-network dispatcher lives outside the user unit dir and is
+    # not manifest-tracked, so neither the loop above nor `trinity restore`
+    # would ever remove it: an uninstalled trinity would keep being invoked
+    # on every network-up event.
+    from trinity.systemd.network_dispatcher import (
+        DISPATCHER_PATH,
+        uninstall_network_dispatcher_script,
+    )
+
+    if DISPATCHER_PATH.is_file():
+        if os.geteuid() != 0:
+            click.echo(
+                f"    {DISPATCHER_PATH} needs root to remove; "
+                "re-run with sudo to finish uninstalling",
+                err=True,
+            )
+        elif uninstall_network_dispatcher_script():
+            click.echo(f"    removed {DISPATCHER_PATH}")
 
 
 @main.command()

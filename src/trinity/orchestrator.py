@@ -122,6 +122,34 @@ def _has_non_default_token_values(config: Config) -> bool:
     return False
 
 
+def _finalise_apply(manifest: Manifest, plan: list[str], *, dry_run: bool) -> list[str]:
+    """Close out an apply: bound the undo history, hand back ownership.
+
+    Must run on **every** non-dry-run exit from :func:`apply_to_surfaces`
+    that reached the write stage. The "Plasma version unknown" branch
+    used to ``return plan`` directly and skip this, so a ``sudo trinity
+    apply`` on a host without ``plasmashell`` on PATH left the manifest
+    log and snapshot directory owned by root — and the next user-mode
+    timer run then failed to append to its own undo log.
+    """
+    if not dry_run:
+        from trinity.manifest import compact
+
+        dropped = compact(manifest)
+        if dropped:
+            plan.append(f"compacted manifest (dropped {dropped} old entries)")
+
+        # If we are running via sudo, every backend/QML write recorded into
+        # the manifest created root-owned entries and snapshots. Restore
+        # ownership of the manifest log and the snapshots/state directory
+        # to the invoking user *after* all writes + compaction are done,
+        # so the daily user-mode systemd timer can keep appending.
+        _restore_shared_owner(manifest.path)
+        _restore_shared_owner(manifest.path.parent)
+
+    return plan
+
+
 def _apply_clock_position(
     *,
     name: str,
@@ -806,7 +834,10 @@ def apply_to_surfaces(
                     "PEP 440 version string to enable QML patching."
                 ),
             )
-            return plan
+            # Skips QML patching only — the image and the surface backends
+            # already ran, so the manifest still needs compacting and
+            # handing back to the invoking user.
+            return _finalise_apply(manifest, plan, dry_run=dry_run)
 
         for name, vendor_path in extract.DEFAULT_TARGETS:
             if not vendor_path.is_file():
@@ -1035,23 +1066,4 @@ def apply_to_surfaces(
                     "no sudo/pkexec found on PATH; re-run with sudo)"
                 )
 
-    # Bound undo history: compact the manifest to the most recent
-    # retention threshold entries and prune orphaned snapshots. Only
-    # runs on a real apply (not dry-run) and only if the pipeline
-    # reached this point without raising.
-    if not dry_run:
-        from trinity.manifest import compact
-
-        dropped = compact(manifest)
-        if dropped:
-            plan.append(f"compacted manifest (dropped {dropped} old entries)")
-
-        # If we are running via sudo, every backend/QML write recorded into
-        # the manifest created root-owned entries and snapshots. Restore
-        # ownership of the manifest log and the snapshots/state directory
-        # to the invoking user *after* all writes + compaction are done,
-        # so the daily user-mode systemd timer can keep appending.
-        _restore_shared_owner(manifest.path)
-        _restore_shared_owner(manifest.path.parent)
-
-    return plan
+    return _finalise_apply(manifest, plan, dry_run=dry_run)

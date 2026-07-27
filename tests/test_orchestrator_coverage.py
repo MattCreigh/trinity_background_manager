@@ -900,3 +900,37 @@ def test_apply_lock_noop_for_dry_run(tmp_path: Path) -> None:
         pass
     # No lockfile should have been created.
     assert not (lock_dir / "lock").exists()
+
+
+def test_finalise_runs_when_plasma_version_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H4: the 'Plasma unknown' branch must still close out the apply.
+
+    It used to `return plan` directly, skipping manifest compaction and
+    the ownership hand-back — so `sudo trinity apply` on a host without
+    plasmashell left the manifest root-owned and the next user-mode timer
+    run could no longer append to its own undo log.
+    """
+    from trinity import orchestrator
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        orchestrator, "_restore_shared_owner", lambda p: calls.append(str(p))
+    )
+
+    m = Manifest(tmp_path / "manifest.jsonl")
+    m.append(op="write", path="/x", prev_sha256=None, new_sha256="a")
+    plan = orchestrator._finalise_apply(m, ["did a thing"], dry_run=False)
+
+    assert plan == ["did a thing"]
+    assert str(m.path) in calls
+    assert str(m.path.parent) in calls
+
+
+def test_finalise_is_a_noop_on_dry_run(tmp_path: Path) -> None:
+    from trinity import orchestrator
+
+    m = Manifest(tmp_path / "manifest.jsonl")
+    assert orchestrator._finalise_apply(m, ["plan"], dry_run=True) == ["plan"]
+    assert not m.path.exists()

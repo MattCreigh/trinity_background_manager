@@ -149,3 +149,79 @@ def test_install_network_dispatcher_invalid_username(tmp_path: Path) -> None:
     for bad in ("user name", "user;inject", "matt&", "1user", "-user"):
         with pytest.raises(ValueError):
             install_network_dispatcher_script(bad, dest_path=dest)
+
+
+def test_uninstall_command_removes_the_dispatcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M3: `trinity uninstall` must remove the --wake-network dispatcher.
+
+    uninstall_network_dispatcher_script existed and was tested, but had
+    no caller: after `sudo trinity install --wake-network`, an
+    uninstalled trinity kept being invoked on every network-up event.
+    """
+    from click.testing import CliRunner
+
+    import trinity.cli as cli_mod
+    from trinity.systemd import network_dispatcher as nd
+
+    dispatcher = tmp_path / "99-trinity-wake"
+    dispatcher.write_text("#!/bin/bash\n", encoding="utf-8")
+
+    monkeypatch.setattr(nd, "DISPATCHER_PATH", dispatcher)
+    monkeypatch.setattr(cli_mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr("trinity.systemd.disable_and_stop", lambda: (True, "stopped"))
+    monkeypatch.setattr("trinity.systemd.systemctl", lambda *a: None)
+
+    result = CliRunner().invoke(cli_mod.main, ["uninstall", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert not dispatcher.exists()
+    assert str(dispatcher) in result.output
+
+
+def test_uninstall_warns_when_dispatcher_needs_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Unprivileged uninstall says what is left over rather than failing."""
+    from click.testing import CliRunner
+
+    import trinity.cli as cli_mod
+    from trinity.systemd import network_dispatcher as nd
+
+    dispatcher = tmp_path / "99-trinity-wake"
+    dispatcher.write_text("#!/bin/bash\n", encoding="utf-8")
+
+    monkeypatch.setattr(nd, "DISPATCHER_PATH", dispatcher)
+    monkeypatch.setattr(cli_mod.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr("trinity.systemd.disable_and_stop", lambda: (True, "stopped"))
+    monkeypatch.setattr("trinity.systemd.systemctl", lambda *a: None)
+
+    result = CliRunner().invoke(cli_mod.main, ["uninstall", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert dispatcher.exists(), "must not silently fail to remove it"
+    assert "needs root" in result.output
+
+
+def test_dispatcher_script_is_written_atomically_and_executable(
+    tmp_path: Path,
+) -> None:
+    """The 0755 mode is applied before the file appears at its final name."""
+    from trinity.systemd.network_dispatcher import install_network_dispatcher_script
+
+    dest = tmp_path / "99-trinity-wake"
+    install_network_dispatcher_script("matt", dest_path=dest)
+
+    assert dest.stat().st_mode & 0o777 == 0o755
+    assert dest.read_text(encoding="utf-8").startswith("#!/bin/bash\n")
+
+
+def test_dispatcher_username_validation_is_case_sensitive() -> None:
+    """L5: the CHANGELOG documents ^[a-z_][a-z0-9_-]*$ — honour it."""
+    from trinity.systemd.network_dispatcher import install_network_dispatcher_script
+
+    with pytest.raises(ValueError, match="invalid username"):
+        install_network_dispatcher_script("Matt")
+    with pytest.raises(ValueError, match="invalid username"):
+        install_network_dispatcher_script("ROOT")
