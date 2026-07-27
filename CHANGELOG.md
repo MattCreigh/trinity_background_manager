@@ -6,9 +6,47 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-07-27
+
+Second golden-master remediation release. Closes two release blockers,
+five high-severity defects and the medium/low findings behind them. No
+new features. The 0.3.1 audit had validated its own headline fix with
+synthetic fixtures only; this release adds a `realqml` test tier that
+runs the patchers against the vendor QML installed on the host.
+
+### Security
+
+- **`trinity restore` is ownership- and permission-neutral (B2).** It chowned *every* restored file to `$SUDO_UID` — including the system files trinity writes: `/etc/sddm.conf.d/trinity.conf` (read by the SDDM daemon as root), the forked SDDM theme, and the vendor lock-screen QML. A user-writable drop-in in `/etc/sddm.conf.d` is a local privilege-escalation path. The bug had already fired on the audit host, leaving `/usr/share/sddm/themes/breeze` owned by an unprivileged user. Each file's owner and mode are now captured before the rewrite and reinstated after it. **If you have run `sudo trinity restore`, check `dpkg --verify plasma-desktop plasma-workspace` and reinstall the affected packages.**
+- **Download size caps are enforced while streaming (H5).** The 5 MiB metadata and 50 MiB image caps were checked against `resp.content`, i.e. after httpx had already buffered the whole body. A chunked response declaring no `Content-Length` could allocate without bound inside the hourly timer. Transfers now abort at the threshold.
+- **Credential headers no longer follow the image request (M5).** `Authorization`, `Cookie`, `X-Api-Key` and friends are sent only to the metadata endpoint you configured. The image URL comes *out of* the metadata document, so forwarding them let whoever controls that document choose where your API key was sent. `_sanitise_headers` had documented this behaviour without implementing it.
+- The GUI no longer logs its bearer token to stdout/journal.
+
+### Fixed
+
+- **`[surface.theme_tokens.clock_position]` rebuilt (B1).** The patcher matched the first line *containing* `id: <clock_id>`. Plasma 6.7's `LockScreenUi.qml` declares `id: clockShadow` nineteen lines before `id: clock`, so the patch landed in the drop shadow — which carries `anchors.fill`, making the injected anchors a hard Qt error. It was also not idempotent (every apply appended another copy of the binding) and its injected line poisoned drift detection, so the next apply reported the vendor file as DRIFTED and dropped a timestamped backup into a system directory. None of it was caught, because Qt 6's `qmllint` reports `duplicate-property-binding` as a warning and exits 0. Now: exact id match, marker-delimited (so a re-patch replaces and `enabled = false` reverts), indentation derived from the declaration, and an axis-aware conflict guard that declines rather than corrupts when the vendor already positions the clock. `lint_file` treats a duplicate binding as fatal despite the exit code.
+- **`ruff format --check` passes (H1).** A required CI step was failing on six files, so `main` was red.
+- **`kwriteconfig6` drops to the invoking user under sudo (H3).** KConfig writes via temp-file + rename, so running it as root left `~/.config/kscreenlockerrc` and `~/.config/plasma-org.kde.plasma.desktop-appletsrc` root-owned after the documented `sudo trinity apply` — after which the user's own System Settings could no longer save them.
+- **The apply epilogue always runs (H4).** The "Plasma version unknown" branch returned early, skipping manifest compaction and the ownership hand-back, so `sudo trinity apply` on a host without `plasmashell` left the manifest root-owned and the next timer run could not append to its own undo log.
+- **The systemd unit's `ReadWritePaths=` covers `%h/.config` (H2).** The desktop and lock backends write `plasma-org.kde.plasma.desktop-appletsrc` and `kscreenlockerrc` there, and neither is under `%h/.config/trinity`. This was masked only because `ProtectHome=` is a no-op for user units on Ubuntu 24.04 / systemd 255; had it become effective the hourly timer would have silently stopped updating the desktop and lock surfaces. `ProtectHome=` is now dropped rather than left as an unenforced claim. `shared_dir`/`user_dir` are templated from the config instead of hardcoded (M8), and `systemd-analyze verify` caught a non-absolute fallback path that systemd silently ignores.
+- **`trinity cycle` takes the apply lock (M2)** and resolves `user_dir` via `expand_behaviour_paths`, matching `apply`. It had neither, so a manual cycle could interleave with the hourly timer.
+- **`trinity uninstall` removes the `--wake-network` dispatcher (M3).** `uninstall_network_dispatcher_script` existed and was tested but had no caller, so an uninstalled trinity kept being invoked on every network-up event.
+- **`install`/`doctor` honour a configured `shared_dir` (M1).** `doctor` reported "[ok] shared dir writable" about a path `apply` never touched.
+- **Logs go to stderr (M4).** They shared stdout with command output.
+- **One malformed provider plugin no longer breaks the registry (M6).**
+- `is_plasmalogin_active()` has a timeout and is memoised (M9); the dry-run plan no longer contradicts itself under plasmalogin (M10).
+- `atomic_write_bytes` preserves an existing destination's mode. `os.replace` swaps the inode, so a write without an explicit mode inherited `mkstemp`'s 0600 — silently narrowing `manifest.jsonl` from 0644 on every compaction. The comment claiming otherwise was wrong.
+- Assorted: dead code removed (`login._set_key`, `bing._MAX_IMAGE_BYTES`, an unused parameter); `verify_image` restores `MAX_IMAGE_PIXELS` when it was `None`; `is_installed()` matches multi-word font families; a hung `fc-cache` no longer surfaces as "unexpected error"; required provider options print `(required)` instead of `PydanticUndefined`; `_toml_literal` refuses non-finite floats; the NetworkManager dispatcher is written atomically and its username check is case-sensitive as documented.
+
 ### Changed
 
-- **GUI runs in a native window instead of the browser.** `trinity-gui` now renders its UI in a native WebKitGTK window (via `webview_go`) rather than shelling out to the default browser, so it no longer opens as a Chrome tab. It still falls back to the system browser on a headless/no-display session. All of the 0.3.1 hardening (bearer token, `Host` check, POST-only, timeouts) is unchanged. `make install` installs the binary to `~/.local/bin` and a KDE `.desktop` launcher to `~/.local/share/applications`. Build deps: `golang-go`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`; a pkg-config shim in `gui/packaging/pkgconfig` maps webkit2gtk-4.0 → 4.1 for Ubuntu 24.04 / KDE Neon.
+- **GUI runs in a native window instead of the browser.** `trinity-gui` now renders its UI in a native WebKitGTK window (via `webview_go`) rather than shelling out to the default browser, so it no longer opens as a Chrome tab. It still falls back to the system browser on a headless/no-display session. All of the 0.3.1 hardening (bearer token, `Host` check, POST-only, timeouts) is unchanged. `make install` installs the binary to `~/.local/bin` and a KDE `.desktop` launcher to `~/.local/share/applications`. Build deps: `golang-go`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`; a pkg-config shim in `gui/packaging/pkgconfig` maps webkit2gtk-4.0 → 4.1 for Ubuntu 24.04 / KDE Neon. Use `make build`, not a bare `go build`.
+- The GUI's POST gate is deny-by-default rather than an allow-list of two named subcommands.
+
+### Testing
+
+- New `realqml` marker: the patchers run against the vendor QML installed on the host, skipping when it is absent. Synthetic-only fixtures are what let B1 ship.
+- CI gained a Go job (`go vet`, `go test`, `make build`). The GUI had shipped for two releases without CI ever compiling it.
+- Coverage floor raised 75% → 85% (currently 85.6%).
 
 ## [0.3.1] — 2026-07-23
 
