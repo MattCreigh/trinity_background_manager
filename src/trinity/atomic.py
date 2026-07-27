@@ -18,10 +18,33 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat as stat_module
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO
+
+
+def _default_mode(dest: Path) -> int:
+    """Mode to apply when the caller did not request one.
+
+    ``os.replace`` swaps the *inode*, so the destination ends up carrying
+    the temp file's mode — and ``tempfile.mkstemp`` creates at ``0600``.
+    Writing a 0644 file through this module without an explicit ``mode``
+    therefore used to silently narrow it to 0600 (this bit the manifest
+    log, which ``_truncate_log`` rewrites on every compaction).
+
+    So: keep the destination's current mode when it already exists, and
+    otherwise fall back to what a plain ``open(path, "wb")`` would have
+    produced (``0666`` minus the process umask).
+    """
+    try:
+        return stat_module.S_IMODE(dest.stat().st_mode)
+    except OSError:
+        pass
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -58,11 +81,14 @@ def _atomic_move(tmp_path: Path, dest: Path, mode: int | None = None) -> None:
     instead of an internal temp file, and the operation still succeeds
     if the destination file itself is writable.
 
-    If ``mode`` is given, it is applied to the destination *after* the
-    move, because ``os.replace`` preserves the mode of the pre-existing
-    file (or uses the process umask for new files), ignoring the mode of
-    the temp file.
+    The resulting mode is applied to the destination *after* the move.
+    ``os.replace`` renames the temp inode over the destination, so the
+    destination inherits the *temp file's* mode (0600 from ``mkstemp``) —
+    not its own former mode. When the caller passes no ``mode`` we
+    reinstate the destination's previous mode via :func:`_default_mode`.
     """
+    if mode is None:
+        mode = _default_mode(dest)
     try:
         os.replace(tmp_path, dest)
         if mode is not None:
@@ -149,7 +175,9 @@ def atomic_write_bytes(
     data:
         Bytes to write.
     mode:
-        Optional POSIX mode to apply to the result, e.g. ``0o644``.
+        POSIX mode to apply to the result, e.g. ``0o644``. When omitted,
+        an existing destination keeps its current mode and a new file
+        gets ``0o666`` minus the umask (see :func:`_default_mode`).
 
     Returns
     -------

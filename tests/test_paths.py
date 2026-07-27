@@ -58,3 +58,62 @@ def test_shared_dir_default(monkeypatch: pytest.MonkeyPatch) -> None:
     assert paths.shared_wallpapers_dir() == __import__("pathlib").Path(
         "/usr/local/share/wallpapers"
     )
+
+
+def test_shared_wallpapers_dir_honours_configured_shared_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1: install/doctor must look at the dir apply actually writes.
+
+    paths.shared_wallpapers_dir() read only $TRINITY_SHARED_DIR or the
+    hardcoded default, so `doctor` cheerfully reported
+    "[ok] shared dir writable: /usr/local/share/wallpapers" about a path
+    that apply never touched whenever shared_dir was configured.
+    """
+    from trinity import paths
+
+    monkeypatch.delenv("TRINITY_SHARED_DIR", raising=False)
+    configured = tmp_path / "my-wallpapers"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[surface]\nschema_version = 1\n"
+        '[surface.source]\nprovider = "bing"\n'
+        f'[surface.behaviour]\nshared_dir = "{configured}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths, "config_file", lambda: cfg)
+
+    assert paths.shared_wallpapers_dir() == configured
+
+
+def test_shared_wallpapers_dir_env_override_still_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """$TRINITY_SHARED_DIR outranks the config (the tests rely on it)."""
+    from trinity import paths
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[surface]\nschema_version = 1\n"
+        '[surface.source]\nprovider = "bing"\n'
+        f'[surface.behaviour]\nshared_dir = "{tmp_path / "from-config"}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths, "config_file", lambda: cfg)
+    monkeypatch.setenv("TRINITY_SHARED_DIR", str(tmp_path / "from-env"))
+
+    assert paths.shared_wallpapers_dir() == tmp_path / "from-env"
+
+
+def test_shared_wallpapers_dir_falls_back_on_broken_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed config must not stop doctor reporting the rest."""
+    from trinity import paths
+
+    monkeypatch.delenv("TRINITY_SHARED_DIR", raising=False)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("this is not [valid toml", encoding="utf-8")
+    monkeypatch.setattr(paths, "config_file", lambda: cfg)
+
+    assert paths.shared_wallpapers_dir() == Path("/usr/local/share/wallpapers")

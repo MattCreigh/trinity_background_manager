@@ -162,3 +162,88 @@ def test_is_paused_detects_runtime_mask(tmp_path: Path, monkeypatch) -> None:
     link.symlink_to("/dev/null")
     with patch.object(writer, "systemctl", return_value=_fake_process("enabled")):
         assert writer.is_paused() is True
+
+
+def test_service_readwritepaths_covers_plasma_config_files() -> None:
+    """H2: the desktop and lock backends write into %h/.config directly.
+
+    DesktopBackend writes %h/.config/plasma-org.kde.plasma.desktop-appletsrc
+    and LockBackend writes %h/.config/kscreenlockerrc. Neither is under
+    %h/.config/trinity, so the previous allow-list would have blocked both
+    the moment the sandbox became enforcing.
+    """
+    text = systemd.render_service(
+        {"trinity_bin": "/bin/trinity", "home_dir": "/home/x"}
+    )
+    rwp = next(ln for ln in text.splitlines() if ln.startswith("ReadWritePaths="))
+    assert "%h/.config" in rwp.split("=", 1)[1].split()
+
+
+def test_service_does_not_claim_unenforced_protecthome() -> None:
+    """ProtectHome= is a no-op for user units on the target platform.
+
+    Shipping it documented a boundary systemd did not apply, and were it
+    ever to apply it would make /run/user read-only and break connect()
+    to the session bus — disabling the live D-Bus wallpaper apply.
+    """
+    text = systemd.render_service(
+        {"trinity_bin": "/bin/trinity", "home_dir": "/home/x"}
+    )
+    directives = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    assert not any(ln.startswith("ProtectHome=") for ln in directives)
+    assert "ProtectSystem=strict" in directives
+
+
+def test_install_templates_configured_dirs_into_readwritepaths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M8: a custom shared_dir/user_dir must reach ReadWritePaths."""
+    from trinity import paths as paths_mod
+
+    cfg_dir = tmp_path / "config" / "trinity"
+    cfg_dir.mkdir(parents=True)
+    config_path = cfg_dir / "config.toml"
+    shared = tmp_path / "custom-wallpapers"
+    state = tmp_path / "custom-state"
+    config_path.write_text(
+        "[surface]\nschema_version = 1\n"
+        '[surface.source]\nprovider = "bing"\n'
+        f'[surface.behaviour]\nshared_dir = "{shared}"\nuser_dir = "{state}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths_mod, "config_file", lambda: config_path)
+
+    svc, _tmr = systemd.install(unit_dir=tmp_path / "units", trinity_bin="/bin/trinity")
+    rwp = next(
+        ln for ln in svc.read_text().splitlines() if ln.startswith("ReadWritePaths=")
+    )
+
+    assert str(shared) in rwp
+    assert str(state) in rwp
+    assert "/usr/local/share/wallpapers" not in rwp
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"trinity_bin": "/bin/trinity", "home_dir": "/home/x"},
+        {
+            "trinity_bin": "/bin/trinity",
+            "home_dir": "/home/x",
+            "user_dir": "/var/lib/trinity",
+            "shared_dir": "/srv/wallpapers",
+        },
+    ],
+)
+def test_readwritepaths_entries_are_all_absolute(context: dict[str, str]) -> None:
+    """systemd silently *ignores* a non-absolute ReadWritePaths= entry.
+
+    "path is not absolute, ignoring" is a warning, not an error, so a
+    `~`-prefixed default would drop the state dir out of the allow-list
+    with nothing to show for it. Caught by `systemd-analyze verify`.
+    """
+    text = systemd.render_service(context)
+    rwp = next(ln for ln in text.splitlines() if ln.startswith("ReadWritePaths="))
+    for entry in rwp.split("=", 1)[1].split():
+        assert entry.startswith(("/", "%h", "%t", "%S")), entry
+        assert not entry.startswith("~"), entry

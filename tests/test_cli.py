@@ -802,6 +802,7 @@ user_dir = "$MY_TEST_VAR/lock_test"
     )
 
     from trinity import paths
+
     monkeypatch.setattr(paths, "config_file", lambda: config_path)
     monkeypatch.setattr(paths, "manifest_file", lambda: tmp_path / "manifest.jsonl")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

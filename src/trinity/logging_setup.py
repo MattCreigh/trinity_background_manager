@@ -1,7 +1,14 @@
 """Structured logging setup.
 
-JSON logs go to stdout and are captured by the systemd journal
-(``journalctl --user -u trinity-pull.service``).
+JSON logs go to **stderr** and are captured by the systemd journal
+(``journalctl --user -u trinity-pull.service``); the unit routes both
+streams there, so nothing is lost.
+
+Diagnostics must not share stdout with command output. They used to:
+``trinity apply --dry-run`` emitted a JSON warning line in the middle of
+its human-readable plan, so piping the plan anywhere fed the consumer a
+mix of two formats — and the CLI's own ``any(line.startswith("wrote "))``
+checks were reading a stream it did not fully control.
 
 This module is named ``logging_setup`` rather than ``logging`` to avoid
 shadowing the stdlib ``logging`` module.  The previous name worked (absolute
@@ -34,7 +41,7 @@ def configure_logging(level: str = "INFO") -> None:
     log_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(
         format="%(message)s",
-        stream=sys.stdout,
+        stream=sys.stderr,
         level=log_level,
         force=True,
     )
@@ -49,7 +56,7 @@ def configure_logging(level: str = "INFO") -> None:
         ],
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=False,
     )
 

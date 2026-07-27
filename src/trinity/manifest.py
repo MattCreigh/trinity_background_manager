@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat as stat_module
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -192,7 +193,6 @@ class Manifest:
 
 
 def snapshot_previous_bytes(
-    manifest: Manifest,
     target: Path,
     snapshots_dir: Path | None = None,
 ) -> tuple[str | None, str | None]:
@@ -224,7 +224,7 @@ def write_tracked(
     snapshots_dir: Path | None = None,
 ) -> ManifestEntry:
     """Atomic write that also records the operation in the manifest."""
-    prev_sha, prev_snap = snapshot_previous_bytes(manifest, target, snapshots_dir)
+    prev_sha, prev_snap = snapshot_previous_bytes(target, snapshots_dir)
     from trinity.atomic import atomic_write_bytes
 
     atomic_write_bytes(target, data, mode=mode)
@@ -236,6 +236,88 @@ def write_tracked(
         new_sha256=new_sha,
         prev_bytes_path=prev_snap,
     )
+
+
+def _stat_owner_mode(target: Path) -> tuple[int, int, int] | None:
+    """Return ``(uid, gid, mode)`` of ``target``, or ``None`` if absent.
+
+    Captured *before* a restore rewrites the file so the original owner
+    and permission bits can be put back afterwards.
+    """
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    return st.st_uid, st.st_gid, stat_module.S_IMODE(st.st_mode)
+
+
+def _reinstate_owner(target: Path, previous: tuple[int, int, int] | None) -> None:
+    """Put ``target``'s pre-restore owner back after an atomic rewrite.
+
+    A restore must be ownership-neutral.  ``atomic_write_bytes`` replaces
+    the destination inode, so under ``sudo`` every restored file lands
+    owned by root — including files in the user's own home that the
+    user-mode systemd timer needs to keep writing.
+
+    The previous implementation corrected this by chowning *every*
+    restored path to ``$SUDO_UID``.  That also handed the invoking user
+    ownership of the system files trinity writes — ``/etc/sddm.conf.d/
+    trinity.conf`` (read by the SDDM daemon as root), the forked SDDM
+    theme, and the vendor lock-screen QML.  A user-writable drop-in in
+    ``/etc/sddm.conf.d`` is a local privilege-escalation path, so the
+    rule is now "restore whatever owner the file already had" rather
+    than "give it to the invoking user".
+
+    Files that did not exist before the restore are handled by
+    :func:`_adopt_invoking_user`.
+    """
+    if previous is None:
+        _adopt_invoking_user(target)
+        return
+    uid, gid, _mode = previous
+    try:
+        current = target.stat()
+    except OSError:
+        return
+    if (current.st_uid, current.st_gid) == (uid, gid):
+        return
+    try:
+        os.chown(target, uid, gid)
+    except OSError:
+        # Not privileged enough to hand the file back. Non-fatal: the
+        # content is already restored, which is what the caller asked for.
+        _log.debug(
+            "restore_owner_reinstate_failed",
+            path=str(target),
+            uid=uid,
+            gid=gid,
+        )
+
+
+def _adopt_invoking_user(target: Path) -> None:
+    """Give a newly (re)created file to the invoking user, home-scoped.
+
+    Only applies under ``sudo`` and only to paths inside the invoking
+    user's home directory.  System paths are deliberately left owned by
+    root — see :func:`_reinstate_owner`.
+    """
+    uid_gid = paths.invoking_user_uid_gid()
+    home = paths.invoking_user_home()
+    if uid_gid is None or home is None:
+        return
+    try:
+        resolved = target.resolve(strict=False)
+        home_resolved = home.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return
+    if not resolved.is_relative_to(home_resolved):
+        _log.debug("restore_owner_skipped_outside_home", path=str(target))
+        return
+    uid, gid = uid_gid
+    try:
+        os.chown(target, uid, gid)
+    except OSError:
+        _log.debug("restore_owner_adopt_failed", path=str(target))
 
 
 def restore(
@@ -259,6 +341,11 @@ def restore(
     Raises ``FileNotFoundError`` *before* applying any entry if any
     referenced snapshot is missing, so the restore is transactional —
     a partial rollback never leaves the system in a half-reverted state.
+
+    A restore is ownership- and permission-neutral: each file's owner and
+    mode are captured before the rewrite and put back afterwards (see
+    :func:`_reinstate_owner`), so reverting under ``sudo`` never hands an
+    unprivileged user a system file such as the SDDM drop-in.
     """
     entries = list(reversed(manifest.iter_entries()))
     if to is not None:
@@ -288,14 +375,12 @@ def restore(
         if entry.op == "write":
             if entry.prev_bytes_path and Path(entry.prev_bytes_path).exists():
                 prev_data = Path(entry.prev_bytes_path).read_bytes()
-                atomic_write_bytes(target, prev_data, mode=0o644)
-                sudo_uid = os.environ.get("SUDO_UID")
-                sudo_gid = os.environ.get("SUDO_GID")
-                if sudo_uid and sudo_gid:
-                    try:
-                        os.chown(target, int(sudo_uid), int(sudo_gid))
-                    except OSError:
-                        pass
+                # Capture owner + mode before the rewrite: os.replace swaps
+                # the inode, so both are lost unless we put them back.
+                previous = _stat_owner_mode(target)
+                mode = previous[2] if previous is not None else 0o644
+                atomic_write_bytes(target, prev_data, mode=mode)
+                _reinstate_owner(target, previous)
                 count += 1
             elif entry.prev_sha256 is None:
                 # No previous content existed; remove the file we wrote.

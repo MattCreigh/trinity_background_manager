@@ -71,6 +71,7 @@ def kwriteconfig(
     if type_:
         argv.extend(["--type", type_])
     argv.append(value)
+    argv = _run_as_invoking_user(argv)
     if dry_run:
         return argv
     _log.info("kwriteconfig", argv=argv)
@@ -101,6 +102,7 @@ def kwriteconfig_nested(
     if type_:
         argv.extend(["--type", type_])
     argv.append(value)
+    argv = _run_as_invoking_user(argv)
     if dry_run:
         return argv
     _log.info("kwriteconfig_nested", argv=argv)
@@ -111,10 +113,18 @@ def kwriteconfig_nested(
 def _run_as_invoking_user(argv: list[str]) -> list[str]:
     """If running as root via sudo, drop to the invoking user.
 
-    Live D-Bus calls must target the *original* user's session bus,
-    otherwise Plasma services on ``/run/user/<uid>`` are not visible.
-    We preserve ``XDG_RUNTIME_DIR`` and ``DBUS_SESSION_BUS_ADDRESS`` so
-    the call reaches the user's PlasmaShell / ScreenSaver services.
+    Two reasons, both load-bearing:
+
+    * Live D-Bus calls must target the *original* user's session bus,
+      otherwise Plasma services on ``/run/user/<uid>`` are not visible.
+      We preserve ``XDG_RUNTIME_DIR`` and ``DBUS_SESSION_BUS_ADDRESS`` so
+      the call reaches the user's PlasmaShell / ScreenSaver services.
+    * ``kwriteconfig6`` writes through a temp file and a rename, so the
+      resulting inode is owned by whoever ran it. Running it as root left
+      ``~/.config/kscreenlockerrc`` and
+      ``~/.config/plasma-org.kde.plasma.desktop-appletsrc`` root-owned
+      after the documented ``sudo trinity apply``, at which point the
+      user's own System Settings could no longer save them.
     """
     sudo_user = os.environ.get("SUDO_USER")
     sudo_uid = os.environ.get("SUDO_UID")

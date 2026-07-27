@@ -310,3 +310,45 @@ def test_atomic_write_bytes_with_exdev_and_existing_file_no_mode(
     atomic_write_bytes(target, b"new")  # no mode
     assert target.read_bytes() == b"new"
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+
+
+def test_atomic_write_preserves_existing_mode_when_none_given(tmp_path: Path) -> None:
+    """L8: os.replace swaps the inode, so an unqualified write used to
+    narrow a 0644 file to mkstemp's 0600. It must keep the current mode."""
+    target = tmp_path / "keepmode.bin"
+    target.write_bytes(b"first")
+    target.chmod(0o644)
+
+    atomic_write_bytes(target, b"second")
+
+    assert target.read_bytes() == b"second"
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+def test_atomic_write_new_file_uses_umask_not_0600(tmp_path: Path) -> None:
+    """A brand-new file matches what a plain open() would have produced."""
+    import os as _os
+
+    target = tmp_path / "brand-new.bin"
+    old = _os.umask(0o022)
+    try:
+        atomic_write_bytes(target, b"data")
+    finally:
+        _os.umask(old)
+
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+def test_truncate_log_keeps_manifest_readable(tmp_path: Path) -> None:
+    """The manifest log stays 0644 across a compaction rewrite."""
+    from trinity import manifest as _manifest
+
+    log = tmp_path / "manifest.jsonl"
+    m = _manifest.Manifest(log)
+    for i in range(3):
+        m.append(op="write", path=f"/x/{i}", prev_sha256=None, new_sha256="a")
+    assert log.stat().st_mode & 0o777 == 0o644
+
+    _manifest._truncate_log(m, m.iter_entries()[-1:])
+
+    assert log.stat().st_mode & 0o777 == 0o644

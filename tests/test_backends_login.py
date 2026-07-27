@@ -230,3 +230,40 @@ def test_login_plasmalogin_needs_root_when_not_writable(
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
 
     assert login_mod.login_surface_needs_root() is True
+
+
+# --- test-isolation guard ----------------------------------------------
+
+
+def test_login_backend_paths_are_sandboxed_during_tests(tmp_path: Path) -> None:
+    """No test may reach the real SDDM / plasmalogin config paths.
+
+    Nineteen tests call apply_to_surfaces(dry_run=False) with the real
+    backend list. Before the conftest fixture existed, LoginBackend wrote
+    a pytest tmp_path into the genuine
+    /usr/share/sddm/themes/breeze/theme.conf.user, pointing the greeter
+    at a directory that vanished when the test ended.
+    """
+    from trinity.backends import login
+
+    for name in (
+        "_THEME_CONF_PATH",
+        "_THEME_CONF_USER_PATH",
+        "_PLASMALOGIN_CONF_DIR",
+        "_PLASMALOGIN_DROPIN",
+    ):
+        value = Path(str(getattr(login, name)))
+        assert not value.is_absolute() or not str(value).startswith(
+            ("/usr/", "/etc/")
+        ), f"login.{name} points at a real system path during tests: {value}"
+
+
+def test_sddm_fork_paths_are_sandboxed_during_tests() -> None:
+    """Same guard for the fork paths (already fixtured — keep it that way)."""
+    from trinity.backends import sddm_fork
+
+    for name in ("FORK_THEME_DIR", "DROPIN_PATH", "VENDOR_BREEZE_DIR"):
+        value = Path(str(getattr(sddm_fork, name)))
+        assert not str(value).startswith(("/usr/", "/etc/")), (
+            f"sddm_fork.{name} points at a real system path during tests: {value}"
+        )

@@ -58,7 +58,7 @@ class LockBackend:
 
         from trinity.manifest import sha256_file, snapshot_previous_bytes
 
-        prev_sha, prev_snap = snapshot_previous_bytes(manifest, file_path)
+        prev_sha, prev_snap = snapshot_previous_bytes(file_path)
 
         try:
             # The kcfg maps the C++ property ``wallpaperPluginId`` to the

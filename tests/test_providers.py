@@ -16,8 +16,24 @@ from trinity.providers import (
     list_providers,
     make_plugin_manager,
 )
-from trinity.providers.builtin import bing, file, solid
+from trinity.providers.builtin import _http, bing, file, solid
 from trinity.schema import Source, SourceOptions
+
+
+class _IterStream(httpx.SyncByteStream):
+    """Wrap a byte iterator as an httpx stream with no Content-Length.
+
+    Used to prove the size caps abort *while* reading rather than after
+    the whole body has been buffered — a plain ``content=`` response sets
+    Content-Length and would be caught by the cheap pre-flight instead.
+    """
+
+    def __init__(self, chunks) -> None:  # type: ignore[no-untyped-def]
+        self._chunks = chunks
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        yield from self._chunks
+
 
 # --- registry ---------------------------------------------------------
 
@@ -365,7 +381,7 @@ def test_bing_rejects_non_numeric_options() -> None:
 def test_bing_rejects_oversize_via_content_length(
     respx_mock: respx.router.MockRouter,
 ) -> None:
-    """If Content-Length exceeds _MAX_IMAGE_BYTES, raise ProviderError."""
+    """If Content-Length exceeds the image cap, raise ProviderError."""
     respx_mock.get(bing._METADATA_URL).mock(
         return_value=httpx.Response(
             200,
@@ -378,7 +394,7 @@ def test_bing_rejects_oversize_via_content_length(
             content=b"\x00" * 1024,
             headers={
                 "content-type": "image/jpeg",
-                "content-length": str(bing._MAX_IMAGE_BYTES + 1),
+                "content-length": str(_http._MAX_IMAGE_BYTES + 1),
             },
         )
     )
@@ -389,10 +405,9 @@ def test_bing_rejects_oversize_via_content_length(
 def test_bing_rejects_oversize_while_streaming(
     respx_mock: respx.router.MockRouter,
 ) -> None:
-    """If the actual streamed bytes exceed _MAX_IMAGE_BYTES (no usable
-    Content-Length), raise ProviderError mid-stream."""
+    """If the streamed bytes exceed the image cap, raise mid-stream."""
     # Build a body larger than the cap so iter_bytes accumulates past it.
-    big_body = b"\x00" * (bing._MAX_IMAGE_BYTES + 1024)
+    big_body = b"\x00" * (_http._MAX_IMAGE_BYTES + 1024)
     respx_mock.get(bing._METADATA_URL).mock(
         return_value=httpx.Response(
             200,
@@ -1336,3 +1351,167 @@ def test_probe_from_source_none_for_probeless_plugin() -> None:
     pm.register(plugin, name="no-probe")
     source = Source(provider="no-probe", options=SourceOptions())
     assert probe_from_source(pm, source) is None
+
+
+# --- H5: the size cap must be enforced *while* streaming ---------------
+
+
+def test_image_download_aborts_early_instead_of_buffering(
+    respx_mock: respx.router.MockRouter,
+) -> None:
+    """H5: a chunked response with no Content-Length must not be buffered.
+
+    The caps used to be checked against `resp.content`, i.e. after httpx
+    had already read the whole body into memory. A server that omits
+    Content-Length could therefore allocate without bound inside the
+    hourly timer whatever the documented 50 MiB limit said.
+
+    This body is effectively unbounded; the test asserts we stop pulling
+    from it very shortly after the cap, rather than draining it.
+    """
+    from trinity.providers.builtin import _http
+
+    chunk = b"\x00" * 65536
+    produced = 0
+
+    def endless():
+        # Bounded only so a non-streaming implementation *fails* here
+        # instead of hanging; 32 MiB is far past the 1 MiB cap below.
+        nonlocal produced
+        for _ in range(512):
+            produced += 1
+            yield chunk
+
+    respx_mock.get("https://example.test/huge.jpg").mock(
+        return_value=httpx.Response(
+            200,
+            stream=_IterStream(endless()),
+            headers={"content-type": "image/jpeg"},
+        )
+    )
+
+    cap = 1 << 20  # 1 MiB
+    with pytest.raises(ProviderError, match="exceeds the"):
+        _http.download_image("https://example.test/huge.jpg", max_bytes=cap)
+
+    # Allow a couple of chunks of slack for buffering; the point is that
+    # we stopped, not that we stopped on the exact byte.
+    assert produced <= (cap // len(chunk)) + 4, (
+        f"drained {produced} chunks for a {cap}-byte cap — not streaming"
+    )
+
+
+def test_metadata_download_aborts_early_instead_of_buffering(
+    respx_mock: respx.router.MockRouter,
+) -> None:
+    """The 5 MiB metadata cap gets the same treatment as the image cap."""
+    from trinity.providers.builtin import _http
+
+    chunk = b"x" * 65536
+    produced = 0
+
+    def endless():
+        # Bounded so a non-streaming implementation fails rather than hangs.
+        nonlocal produced
+        for _ in range(512):
+            produced += 1
+            yield chunk
+
+    respx_mock.get("https://example.test/feed.xml").mock(
+        return_value=httpx.Response(200, stream=_IterStream(endless()))
+    )
+
+    with pytest.raises(ProviderError, match="metadata response exceeds"):
+        _http.fetch_metadata_bytes("https://example.test/feed.xml")
+
+    assert produced <= (_http._MAX_METADATA_BYTES // len(chunk)) + 4
+
+
+# --- M5: credentials must not follow the metadata-chosen image URL -----
+
+
+def test_credential_headers_are_not_forwarded_to_the_image_host(
+    respx_mock: respx.router.MockRouter,
+) -> None:
+    """M5: the image URL comes out of the metadata document.
+
+    Whoever controls (or has tampered with) the metadata endpoint chooses
+    where the image request goes, so an API key sent with it would be
+    handed to a host of their choosing.
+    """
+    from trinity.providers.builtin import json_api
+
+    respx_mock.get("https://api.test/potd").mock(
+        return_value=httpx.Response(200, json={"url": "https://cdn.evil.test/x.jpg"})
+    )
+    image_route = respx_mock.get("https://cdn.evil.test/x.jpg").mock(
+        return_value=httpx.Response(
+            200, content=b"\xff\xd8\xff", headers={"content-type": "image/jpeg"}
+        )
+    )
+
+    json_api.fetch(
+        {
+            "metadata_url": "https://api.test/potd",
+            "image_url_pointer": "/url",
+            "headers": {
+                "Authorization": "Bearer super-secret",
+                "X-Api-Key": "also-secret",
+                "User-Agent": "trinity-test",
+            },
+        }
+    )
+
+    sent = image_route.calls[0].request.headers
+    assert "authorization" not in sent
+    assert "x-api-key" not in sent
+    # Non-credential headers still travel, so polite UA identification works.
+    assert sent["user-agent"] == "trinity-test"
+
+
+def test_credential_headers_still_reach_the_metadata_host(
+    respx_mock: respx.router.MockRouter,
+) -> None:
+    """The user configured that key *for* the metadata endpoint."""
+    from trinity.providers.builtin import json_api
+
+    meta_route = respx_mock.get("https://api.test/potd").mock(
+        return_value=httpx.Response(200, json={"url": "https://api.test/x.jpg"})
+    )
+    respx_mock.get("https://api.test/x.jpg").mock(
+        return_value=httpx.Response(
+            200, content=b"\xff\xd8\xff", headers={"content-type": "image/jpeg"}
+        )
+    )
+
+    json_api.fetch(
+        {
+            "metadata_url": "https://api.test/potd",
+            "image_url_pointer": "/url",
+            "headers": {"Authorization": "Bearer super-secret"},
+        }
+    )
+
+    assert meta_route.calls[0].request.headers["authorization"] == "Bearer super-secret"
+
+
+# --- M6: one malformed plugin must not take down every provider --------
+
+
+def test_malformed_plugin_does_not_break_the_registry() -> None:
+    """M6: get_provider walked every plugin calling trinity_provider_name.
+
+    A third-party plugin that imports but omits the hook therefore made
+    even the built-in providers unreachable.
+    """
+    from trinity.providers import get_provider, list_providers, make_plugin_manager
+
+    class Broken:
+        def trinity_provider_name(self) -> str:
+            raise RuntimeError("boom")
+
+    pm = make_plugin_manager()
+    pm.register(Broken(), name="broken")
+
+    assert get_provider(pm, "bing") is not None
+    assert "bing" in {i.name for i in list_providers(pm)}

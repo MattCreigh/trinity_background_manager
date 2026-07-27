@@ -40,6 +40,15 @@ _LOCKSCREEN_QML_NAMES = frozenset(
 )
 
 
+class _Unset:
+    """Sentinel for "the attribute was not present at all".
+
+    ``None`` cannot serve here: it is PIL's documented value for
+    *disabling* the decompression-bomb check, so ``verify_image`` must be
+    able to tell "unset" from "explicitly disabled" when restoring it.
+    """
+
+
 @contextmanager
 def _noop_lock() -> Any:
     """No-op context manager for dry runs (no lock needed)."""
@@ -120,6 +129,62 @@ def _has_non_default_token_values(config: Config) -> bool:
     if surface.lock != default_lock:
         return True
     return False
+
+
+def _finalise_apply(manifest: Manifest, plan: list[str], *, dry_run: bool) -> list[str]:
+    """Close out an apply: bound the undo history, hand back ownership.
+
+    Must run on **every** non-dry-run exit from :func:`apply_to_surfaces`
+    that reached the write stage. The "Plasma version unknown" branch
+    used to ``return plan`` directly and skip this, so a ``sudo trinity
+    apply`` on a host without ``plasmashell`` on PATH left the manifest
+    log and snapshot directory owned by root — and the next user-mode
+    timer run then failed to append to its own undo log.
+    """
+    if not dry_run:
+        from trinity.manifest import compact
+
+        dropped = compact(manifest)
+        if dropped:
+            plan.append(f"compacted manifest (dropped {dropped} old entries)")
+
+        # If we are running via sudo, every backend/QML write recorded into
+        # the manifest created root-owned entries and snapshots. Restore
+        # ownership of the manifest log and the snapshots/state directory
+        # to the invoking user *after* all writes + compaction are done,
+        # so the daily user-mode systemd timer can keep appending.
+        _restore_shared_owner(manifest.path)
+        _restore_shared_owner(manifest.path.parent)
+
+    return plan
+
+
+def _apply_clock_position(
+    *,
+    name: str,
+    path: Path,
+    clock_id: str,
+    position: Any,
+    manifest: Manifest,
+    plan: list[str],
+) -> None:
+    """Patch the clock position on ``path`` and record the outcome.
+
+    Extracted so the normal and ``--adopt-drift`` paths share one
+    implementation. They previously carried copy-pasted blocks, which is
+    how the same clock defect came to exist twice.
+    """
+    from trinity.theme.qml_patch import apply_clock_position_tokens
+
+    text_before = path.read_text(encoding="utf-8", errors="replace")
+    clock_text, clock_msg = apply_clock_position_tokens(
+        text=text_before,
+        clock_id=clock_id,
+        position=position,
+    )
+    if clock_text != text_before:
+        write_tracked(manifest, path, clock_text.encode("utf-8"), mode=0o644)
+    plan.append(f"QML clock '{name}': {clock_msg}")
 
 
 def _restore_shared_owner(path: Path) -> None:
@@ -252,7 +317,7 @@ def verify_image(data: bytes) -> bytes:
     """
     import warnings
 
-    orig_max_pixels = getattr(Image, "MAX_IMAGE_PIXELS", None)
+    orig_max_pixels: int | None | _Unset = getattr(Image, "MAX_IMAGE_PIXELS", _Unset())
     Image.MAX_IMAGE_PIXELS = 50_000_000  # 50M pixels ≈ 50 MP ceiling
     try:
         with warnings.catch_warnings():
@@ -282,7 +347,10 @@ def verify_image(data: bytes) -> bytes:
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ProviderError(f"downloaded data is not a valid image: {exc}") from exc
     finally:
-        if orig_max_pixels is not None:
+        # `MAX_IMAGE_PIXELS = None` is PIL's documented way to *disable*
+        # the bomb check, so "is not None" was not a valid "was it set?"
+        # test: a caller who had disabled it got 50M left behind forever.
+        if not isinstance(orig_max_pixels, _Unset):
             Image.MAX_IMAGE_PIXELS = orig_max_pixels
 
 
@@ -725,9 +793,19 @@ def apply_to_surfaces(
                     "sddm theme fork: dry-run (simulate fork directory removal)"
                 )
     elif dry_run:
+        from trinity.backends import login as login_backend
         from trinity.backends import sddm_fork
 
+        # Under plasmalogin the SDDM fork is inert, and the block above
+        # already said so. Planning to patch a file inside a fork we just
+        # declared skipped made the dry run contradict itself.
+        plasmalogin = login_backend.is_plasmalogin_active()
         for name, vendor_path in extract.DEFAULT_TARGETS:
+            if name == "sddm_login" and plasmalogin:
+                plan.append(
+                    "QML sddm_login: skipped (plasmalogin is the active greeter)"
+                )
+                continue
             path = (
                 sddm_fork.FORK_THEME_DIR / vendor_path.name
                 if (name == "sddm_login" and expanded.surface.theme_tokens.enabled)
@@ -749,7 +827,6 @@ def apply_to_surfaces(
         from trinity.theme.qml_patch import (
             FontPatch,
             LockPatch,
-            apply_clock_position_tokens,
             apply_font_tokens,
             apply_lock_tokens,
         )
@@ -779,7 +856,10 @@ def apply_to_surfaces(
                     "PEP 440 version string to enable QML patching."
                 ),
             )
-            return plan
+            # Skips QML patching only — the image and the surface backends
+            # already ran, so the manifest still needs compacting and
+            # handing back to the invoking user.
+            return _finalise_apply(manifest, plan, dry_run=dry_run)
 
         for name, vendor_path in extract.DEFAULT_TARGETS:
             if not vendor_path.is_file():
@@ -832,18 +912,14 @@ def apply_to_surfaces(
                     plan.append(f"QML lock '{name}': {lmsg}")
 
                 if expanded.surface.theme_tokens.clock_position.enabled:
-                    clock_id = descriptor.clock_id
-                    text_before = path.read_text(encoding="utf-8", errors="replace")
-                    clock_text, clock_msg = apply_clock_position_tokens(
-                        text=text_before,
-                        clock_id=clock_id,
+                    _apply_clock_position(
+                        name=name,
+                        path=path,
+                        clock_id=descriptor.clock_id,
                         position=expanded.surface.theme_tokens.clock_position,
+                        manifest=manifest,
+                        plan=plan,
                     )
-                    if clock_text != text_before:
-                        write_tracked(
-                            manifest, path, clock_text.encode("utf-8"), mode=0o644
-                        )
-                    plan.append(f"QML clock '{name}': {clock_msg}")
 
                 # Post-patch qmllint validation: a QML syntax error
                 # introduced by a trinity patch would cause the SDDM
@@ -926,18 +1002,14 @@ def apply_to_surfaces(
                         plan.append(f"QML lock '{name}': {lmsg}")
 
                     if expanded.surface.theme_tokens.clock_position.enabled:
-                        clock_id = descriptor.clock_id
-                        text_before = path.read_text(encoding="utf-8", errors="replace")
-                        clock_text, clock_msg = apply_clock_position_tokens(
-                            text=text_before,
-                            clock_id=clock_id,
+                        _apply_clock_position(
+                            name=name,
+                            path=path,
+                            clock_id=descriptor.clock_id,
                             position=expanded.surface.theme_tokens.clock_position,
+                            manifest=manifest,
+                            plan=plan,
                         )
-                        if clock_text != text_before:
-                            write_tracked(
-                                manifest, path, clock_text.encode("utf-8"), mode=0o644
-                            )
-                        plan.append(f"QML clock '{name}': {clock_msg}")
                 else:
                     # Drifted vendor file: skip patching but keep going
                     # so other surfaces still apply. The user must
@@ -1016,23 +1088,4 @@ def apply_to_surfaces(
                     "no sudo/pkexec found on PATH; re-run with sudo)"
                 )
 
-    # Bound undo history: compact the manifest to the most recent
-    # retention threshold entries and prune orphaned snapshots. Only
-    # runs on a real apply (not dry-run) and only if the pipeline
-    # reached this point without raising.
-    if not dry_run:
-        from trinity.manifest import compact
-
-        dropped = compact(manifest)
-        if dropped:
-            plan.append(f"compacted manifest (dropped {dropped} old entries)")
-
-        # If we are running via sudo, every backend/QML write recorded into
-        # the manifest created root-owned entries and snapshots. Restore
-        # ownership of the manifest log and the snapshots/state directory
-        # to the invoking user *after* all writes + compaction are done,
-        # so the daily user-mode systemd timer can keep appending.
-        _restore_shared_owner(manifest.path)
-        _restore_shared_owner(manifest.path.parent)
-
-    return plan
+    return _finalise_apply(manifest, plan, dry_run=dry_run)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -81,7 +82,6 @@ def test_refresh_state_temporal_offset_round_trip(tmp_path: Path) -> None:
     loaded = refresh_state.load(path)
     assert loaded is not None
     assert loaded.temporal_offset == 3
-
 
 
 # --- orchestrator with temporal_offset ---------------------------------
@@ -286,6 +286,7 @@ user_dir = "{user_state}"
     )
 
     from trinity import paths
+
     monkeypatch.setattr(paths, "config_file", lambda: config_path)
     monkeypatch.setattr(paths, "manifest_file", lambda: tmp_path / "manifest.jsonl")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -293,6 +294,85 @@ user_dir = "{user_state}"
     runner = CliRunner()
     result = runner.invoke(main, ["cycle", "--offset", "2"])
     from trinity.cli import CLIError
+
     assert isinstance(result.exception, CLIError)
     assert result.exception.status == 2
     assert "does not support temporal cycling" in str(result.exception)
+
+
+def test_cycle_takes_the_apply_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M2: a manual cycle must serialise against the hourly timer.
+
+    `apply` has taken an flock since 0.2.7; `cycle` reached the same
+    manifest and shared files without one.
+    """
+    import trinity.cli as cli_mod
+
+    acquired: list[str] = []
+
+    @contextmanager
+    def fake_lock(user_dir):  # type: ignore[no-untyped-def]
+        acquired.append(str(user_dir))
+        yield
+
+    monkeypatch.setattr("trinity.orchestrator._apply_lock", fake_lock, raising=False)
+    monkeypatch.setattr(
+        "trinity.orchestrator.apply_to_surfaces",
+        lambda *a, **k: ["wrote /tmp/x.jpg"],
+    )
+
+    state = tmp_path / "state"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[surface]\nschema_version = 1\n"
+        '[surface.source]\nprovider = "bing"\n'
+        f'[surface.behaviour]\nuser_dir = "{state}"\n',
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_mod.main, ["cycle", "--offset", "2", "--config", str(cfg)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert acquired == [str(state)], "cycle did not take the apply lock"
+
+
+def test_cycle_expands_env_vars_in_user_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M2: `$VAR` in user_dir must resolve the same way it does for apply."""
+    import trinity.cli as cli_mod
+
+    monkeypatch.setenv("TRINITY_TEST_STATE", str(tmp_path / "state"))
+
+    seen: list[str] = []
+
+    @contextmanager
+    def fake_lock(user_dir):  # type: ignore[no-untyped-def]
+        seen.append(str(user_dir))
+        yield
+
+    monkeypatch.setattr("trinity.orchestrator._apply_lock", fake_lock, raising=False)
+    monkeypatch.setattr(
+        "trinity.orchestrator.apply_to_surfaces", lambda *a, **k: ["ok"]
+    )
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "[surface]\nschema_version = 1\n"
+        '[surface.source]\nprovider = "bing"\n'
+        '[surface.behaviour]\nuser_dir = "$TRINITY_TEST_STATE"\n',
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_mod.main, ["cycle", "--offset", "1", "--config", str(cfg)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [str(tmp_path / "state")], seen

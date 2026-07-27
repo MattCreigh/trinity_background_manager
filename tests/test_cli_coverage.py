@@ -622,3 +622,36 @@ def test_migrate_from_shell_writes_starter(
     assert cfg.exists(), f"output={result.output!r}"
     assert "wrote starter config" in result.output or "wrote" in result.output
     assert "[surface.source]" in cfg.read_text()
+
+
+def test_logs_go_to_stderr_not_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M4: diagnostics must not share stdout with command output.
+
+    `trinity apply --dry-run` used to emit a JSON warning line in the
+    middle of its human-readable plan, so piping the plan fed the
+    consumer a mix of two formats.
+    """
+    from trinity.logging_setup import configure_logging, get_logger
+
+    configure_logging("INFO")
+    get_logger("test").warning("a_diagnostic_event", hint="should not be on stdout")
+
+    captured = capsys.readouterr()
+    assert "a_diagnostic_event" not in captured.out
+    assert "a_diagnostic_event" in captured.err
+
+
+def test_provider_info_prints_required_not_the_pydantic_sentinel() -> None:
+    """L10: a required field's default is PydanticUndefined, not None."""
+    from click.testing import CliRunner
+
+    from trinity.cli import main
+
+    result = CliRunner().invoke(main, ["provider", "info", "json-api"])
+
+    assert result.exit_code == 0, result.output
+    assert "PydanticUndefined" not in result.output
+    # metadata_url and image_url_pointer are both required.
+    assert result.output.count("(required)") >= 2

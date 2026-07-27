@@ -101,3 +101,49 @@ def _mock_sddm_fork_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(sddm_fork, "FORK_THEME_DIR", themes / "trinity-breeze")
     monkeypatch.setattr(sddm_fork, "DROPIN_PATH", dropin)
     monkeypatch.setattr(sddm_fork, "VENDOR_BREEZE_DIR", themes / "breeze")
+
+
+@pytest.fixture(autouse=True)
+def _mock_login_surface_paths(tmp_path, monkeypatch):
+    """Redirect the *login backend's* vendor paths into tmp_path.
+
+    The fork paths above were sandboxed; these were not. Nineteen tests
+    call ``apply_to_surfaces(dry_run=False)`` with the real backend list,
+    so ``LoginBackend.apply()`` ran against the genuine
+    ``/usr/share/sddm/themes/breeze/theme.conf.user`` — and wrote a
+    pytest ``tmp_path`` into it. The audit host still had::
+
+        # Written by Trinity — unified surface manager.
+        background=/tmp/pytest-of-matt/pytest-32/.../last_wallpaper.jpg
+
+    sitting in the real SDDM theme directory, pointing the greeter at a
+    path that no longer exists.
+
+    It only *succeeded* because a separate defect (the blanket chown in
+    ``manifest.restore``) had already handed that directory to the
+    invoking user. On an intact system ``_can_write`` returns False and
+    the backend raises instead — so the two bugs masked each other.
+    """
+    from trinity.backends import login
+
+    breeze = tmp_path / "sddm" / "themes" / "breeze"
+    plasmalogin_dir = tmp_path / "etc" / "plasmalogin.conf.d"
+    monkeypatch.setattr(login, "_THEME_CONF_PATH", breeze / "theme.conf")
+    monkeypatch.setattr(login, "_THEME_CONF_USER_PATH", breeze / "theme.conf.user")
+    monkeypatch.setattr(login, "_PLASMALOGIN_CONF_DIR", plasmalogin_dir)
+    monkeypatch.setattr(login, "_PLASMALOGIN_DROPIN", plasmalogin_dir / "trinity.conf")
+
+
+@pytest.fixture(autouse=True)
+def _reset_plasmalogin_cache():
+    """Clear the memoised greeter probe between tests.
+
+    ``is_plasmalogin_active`` is memoised per process (it used to fork
+    ``systemctl`` several times per apply); without this, the first
+    test to resolve it would pin the answer for the whole session.
+    """
+    from trinity.backends import login
+
+    login._reset_plasmalogin_cache_for_tests()
+    yield
+    login._reset_plasmalogin_cache_for_tests()

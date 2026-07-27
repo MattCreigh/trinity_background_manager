@@ -57,7 +57,6 @@ def source_fingerprint(provider: str, options: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -124,17 +126,42 @@ def _resolve_safely(host: str) -> str:
 _resolve_safely_hook = _resolve_safely
 
 
-def _sanitise_headers(headers: dict[str, str]) -> dict[str, str]:
-    """Cap header count and value length; drop auth-sensitive headers.
+# Headers that carry a credential. They are legitimate on the metadata
+# request the user configured (NASA APOD wants an API key), but must not
+# follow to the *image* request: that URL comes out of the metadata
+# document, so whoever controls the metadata endpoint — or anyone who
+# has tampered with it — chooses where the credential is sent.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-goog-api-key",
+        "x-amz-security-token",
+    }
+)
 
-    Prevents the user from injecting unbounded header data or echo of
-    secrets via the config file.
+
+def _sanitise_headers(
+    headers: dict[str, str], *, drop_credentials: bool = False
+) -> dict[str, str]:
+    """Cap header count and value length.
+
+    Prevents the user from injecting unbounded header data via the config
+    file.  With ``drop_credentials`` the known credential-bearing headers
+    are removed as well — see :data:`_CREDENTIAL_HEADERS`.
     """
     out: dict[str, str] = {}
     for k, v in headers.items():
         if len(out) >= _MAX_HEADERS:
             break
         if not isinstance(v, str) or len(v) > _MAX_HEADER_VALUE_LEN:
+            continue
+        if drop_credentials and k.strip().lower() in _CREDENTIAL_HEADERS:
             continue
         out[k] = v
     return out
@@ -152,18 +179,8 @@ def _sanitise_params(params: dict[str, str]) -> dict[str, str]:
     return out
 
 
-def _get_validated(
-    client: httpx.Client,
-    url: str,
-    *,
-    params: dict[str, str] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """GET ``url``, re-validating scheme + HTTPS + SSRF on every hop.
-
-    Shared by the metadata and image fetchers so the security rules are
-    defined once.  ``params`` are only sent on the initial request;
-    redirect targets already encode the query they want.
+def _validate_hop(url: str) -> None:
+    """Scheme + HTTPS + SSRF pre-flight for one request target.
 
     SSRF pre-flight: resolve the hostname and reject private /
     loopback / link-local / reserved addresses *before* connecting.
@@ -180,23 +197,78 @@ def _get_validated(
     _require_https(url)
     _resolve_safely_hook(urlparse(url).hostname or "")
 
-    resp = client.get(url, params=params, headers=headers, follow_redirects=False)
-    # Manual redirect loop so each hop is re-validated.
-    hops = 0
-    while resp.is_redirect and hops < _MAX_REDIRECTS:
-        location = resp.headers.get("location", "")
-        resp.close()
-        if not location:
-            raise ProviderError("redirect with no Location header")
-        next_url = urljoin(url, location)
-        _check_scheme(next_url)
-        _require_https(next_url)
-        _resolve_safely_hook(urlparse(next_url).hostname or "")
-        resp = client.get(next_url, headers=headers, follow_redirects=False)
-        hops += 1
-    if resp.is_redirect:
-        raise ProviderError(f"redirect cap ({_MAX_REDIRECTS}) exceeded for {url}")
-    return resp
+
+def _read_capped(resp: httpx.Response, *, max_bytes: int, what: str) -> bytes:
+    """Read a response body, aborting once ``max_bytes`` is exceeded.
+
+    The caps used to be checked against ``resp.content``, i.e. *after*
+    httpx had already buffered the whole body into memory. A server that
+    omits ``Content-Length`` (any chunked response) could therefore
+    allocate without bound inside the hourly timer, whatever the
+    documented 5 MiB / 50 MiB limits said.
+
+    Reading incrementally and bailing at the threshold makes the cap
+    mean what the docstring, the provider modules and the README all
+    claim it means.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            resp.close()
+            raise ProviderError(f"{what} exceeds the {max_bytes}-byte cap")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@contextmanager
+def _stream_validated(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> Iterator[httpx.Response]:
+    """Stream ``url``, re-validating scheme + HTTPS + SSRF on every hop.
+
+    Shared by the metadata and image fetchers so the security rules are
+    defined once.  ``params`` are only sent on the initial request;
+    redirect targets already encode the query they want.
+
+    The response is yielded *unread* so the caller can enforce a size
+    cap while consuming it — see :func:`_read_capped`.
+    """
+    _validate_hop(url)
+
+    with client.stream(
+        "GET", url, params=params, headers=headers, follow_redirects=False
+    ) as resp:
+        current = resp
+        stack: list[Any] = []
+        try:
+            # Manual redirect loop so each hop is re-validated.
+            hops = 0
+            while current.is_redirect and hops < _MAX_REDIRECTS:
+                location = current.headers.get("location", "")
+                if not location:
+                    raise ProviderError("redirect with no Location header")
+                next_url = urljoin(url, location)
+                _validate_hop(next_url)
+                ctx = client.stream(
+                    "GET", next_url, headers=headers, follow_redirects=False
+                )
+                stack.append(ctx)
+                current = ctx.__enter__()
+                hops += 1
+            if current.is_redirect:
+                raise ProviderError(
+                    f"redirect cap ({_MAX_REDIRECTS}) exceeded for {url}"
+                )
+            yield current
+        finally:
+            for ctx in reversed(stack):
+                ctx.__exit__(None, None, None)
 
 
 def fetch_metadata_bytes(
@@ -215,17 +287,16 @@ def fetch_metadata_bytes(
     clean_headers = _sanitise_headers(headers or {})
 
     with httpx.Client(timeout=timeout) as client:
-        resp = _get_validated(client, url, params=clean_params, headers=clean_headers)
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"metadata request returned HTTP {resp.status_code}: {url}"
+        with _stream_validated(
+            client, url, params=clean_params, headers=clean_headers
+        ) as resp:
+            if resp.status_code >= 400:
+                raise ProviderError(
+                    f"metadata request returned HTTP {resp.status_code}: {url}"
+                )
+            return _read_capped(
+                resp, max_bytes=_MAX_METADATA_BYTES, what="metadata response"
             )
-        content = resp.content
-        if len(content) > _MAX_METADATA_BYTES:
-            raise ProviderError(
-                f"metadata response exceeds {_MAX_METADATA_BYTES}-byte cap"
-            )
-        return content
 
 
 def fetch_metadata_json(
@@ -262,36 +333,37 @@ def download_image(
     Returns ``(bytes, content_type)``.  ``content_type`` defaults to
     ``image/jpeg`` if the server doesn't send one.  Raises
     ``ProviderError`` on any failure.
+
+    Credential-bearing headers are stripped: the image URL is chosen by
+    the metadata document, so forwarding an API key here would hand it
+    to whatever host that document names.
     """
-    clean_headers = _sanitise_headers(headers or {})
+    clean_headers = _sanitise_headers(headers or {}, drop_credentials=True)
 
     with httpx.Client(timeout=timeout) as client:
-        resp = _get_validated(client, url, headers=clean_headers)
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"image request returned HTTP {resp.status_code}: {url}"
-            )
-        # Pre-flight Content-Length check: refuse before loading the
-        # body into memory.  The cap is also re-enforced below in case
-        # the server lied about Content-Length.
-        cl_header = resp.headers.get("content-length")
-        if cl_header is not None:
-            try:
-                cl = int(cl_header)
-            except ValueError:
-                cl = -1
-            if cl > max_bytes:
+        with _stream_validated(client, url, headers=clean_headers) as resp:
+            if resp.status_code >= 400:
                 raise ProviderError(
-                    f"image Content-Length {cl} exceeds the "
-                    f"{max_bytes}-byte download cap"
+                    f"image request returned HTTP {resp.status_code}: {url}"
                 )
-        # httpx has already loaded the body in the simple client.get()
-        # path; we cap it again below in case the server lied about
-        # Content-Length.
-        body = resp.content
-        if len(body) > max_bytes:
-            raise ProviderError(f"image exceeds the {max_bytes}-byte download cap")
-        content_type = resp.headers.get("content-type", "image/jpeg").split(";")[0]
+            # Cheap pre-flight: refuse before transferring anything when
+            # the server is honest about the size.
+            cl_header = resp.headers.get("content-length")
+            if cl_header is not None:
+                try:
+                    cl = int(cl_header)
+                except ValueError:
+                    cl = -1
+                if cl > max_bytes:
+                    raise ProviderError(
+                        f"image Content-Length {cl} exceeds the "
+                        f"{max_bytes}-byte download cap"
+                    )
+            # Real enforcement: stop reading the moment the cap is passed,
+            # so a chunked response with no Content-Length cannot allocate
+            # without bound.
+            body = _read_capped(resp, max_bytes=max_bytes, what="image")
+            content_type = resp.headers.get("content-type", "image/jpeg").split(";")[0]
     return body, content_type
 
 

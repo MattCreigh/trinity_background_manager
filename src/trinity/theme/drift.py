@@ -26,6 +26,7 @@ from trinity.theme import extract
 from trinity.theme.qml_patch import (
     HEADER_LINE,
     _get_pattern,
+    strip_clock_position_block,
 )
 
 if TYPE_CHECKING:
@@ -166,6 +167,10 @@ def normalize_managed_values(text: str, *, target_name: str | None = None) -> st
        ``on_idle_dim_seconds`` does not register as drift.
     3. The wake-keypress guard (inserted into the password box's
        ``Keys.onPressed`` handler in ``MainBlock.qml``) is removed.
+    4. The injected clock-position block is removed. Without this, a
+       ``[surface.theme_tokens.clock_position]`` patch reads as vendor
+       drift on the *next* apply, so trinity refuses to patch and drops
+       a timestamped backup into a system directory on every run.
 
     Used only when computing the drift hash, so a vanilla
     ``extract()`` round-trip does not corrupt the stored pristine
@@ -194,7 +199,7 @@ def normalize_managed_values(text: str, *, target_name: str | None = None) -> st
     text = _get_pattern(
         "plasma_lockscreen_mainblock", "wake_guard", field="remove_anchor"
     ).sub("", text)
-    return text
+    return strip_clock_position_block(text)
 
 
 def on_disk_stripped_hash(vendor_path: Path, *, name: str | None = None) -> str | None:

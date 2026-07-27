@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from trinity import paths
+from trinity.logging_setup import get_logger
+
+_log = get_logger(__name__)
 
 # Default timeout for ``systemctl --user`` calls. Long enough for a slow
 # first D-Bus call, short enough that a hung user manager surfaces as an
@@ -40,15 +43,30 @@ TimeoutStartSec=120
 # D-Bus call sooner in the unit logs.
 TimeoutStopSec=30
 # Sandbox: restrict what the service can do even if compromised.
-# trinity needs: write to ~/.config/trinity + ~/.local/state/trinity +
-# /usr/local/share/wallpapers; network for the Bing provider; no new
-# privileges; no access to /tmp (PrivateTmp); read-only access to /home
-# except the state/config dirs above.
+#
+# trinity writes to four places, and ReadWritePaths must name all of
+# them or the corresponding surface silently stops updating:
+#   1. the trinity config dir              (%h/.config/trinity)
+#   2. the trinity state dir               ({user_dir})
+#   3. the shared wallpaper dir            ({shared_dir})
+#   4. Plasma's own config files           (%h/.config)
+# (4) is the one that is easy to miss: the desktop backend writes
+# %h/.config/plasma-org.kde.plasma.desktop-appletsrc and the lock
+# backend writes %h/.config/kscreenlockerrc, both through kwriteconfig6.
+# Neither lives under %h/.config/trinity.
+#
+# NOTE on ProtectHome=: it is deliberately absent. On a *user* manager it
+# does not take effect on Ubuntu 24.04 / systemd 255 (verified with
+# systemd-run --user: $HOME stayed writable and /run/user stayed rw),
+# so listing it documented a boundary that was not enforced. Were it to
+# become effective it would also make /run/user read-only, which breaks
+# connect() to the session bus and so disables the live D-Bus wallpaper
+# apply. ProtectSystem=strict *is* effective here and is what actually
+# keeps /usr read-only.
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.config/trinity %h/.local/state/trinity /usr/local/share/wallpapers
+ReadWritePaths=%h/.config {user_dir} {shared_dir}
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
@@ -128,7 +146,27 @@ def _get_unit_dir() -> Path:
 
 
 def render_service(context: dict[str, Any]) -> str:
-    return _SERVICE_TEMPLATE.format(**context)
+    """Render the service unit.
+
+    ``user_dir`` / ``shared_dir`` fill the ``ReadWritePaths=`` allow-list
+    and default to the schema defaults, so callers that only supply
+    ``trinity_bin`` and ``home_dir`` still render a valid unit.
+
+    The fallbacks use systemd's ``%h`` specifier rather than ``~``:
+    ``ReadWritePaths=`` requires absolute paths and silently *ignores*
+    a tilde entry ("path is not absolute, ignoring"), which would drop
+    the state directory out of the allow-list without any error.
+    """
+    from trinity.schema import Behaviour
+
+    defaults = Behaviour()
+    return _SERVICE_TEMPLATE.format(
+        **{
+            "user_dir": defaults.user_dir.replace("~", "%h", 1),
+            "shared_dir": defaults.shared_dir,
+            **context,
+        }
+    )
 
 
 def render_timer() -> str:
@@ -138,6 +176,37 @@ def render_timer() -> str:
 def render_wake_timer() -> str:
     """Render the wake-enabled timer template (WakeSystem=true)."""
     return _WAKE_TIMER_TEMPLATE
+
+
+def _sandbox_paths() -> tuple[str, str]:
+    """Return the ``(user_dir, shared_dir)`` the unit must be able to write.
+
+    Read from the user's config when there is one, so a non-default
+    ``[surface.behaviour]`` is reflected in ``ReadWritePaths=``. The
+    template used to hardcode ``/usr/local/share/wallpapers``, which left
+    a user with a custom ``shared_dir`` running a timer that could not
+    write it.
+    """
+    from trinity.schema import Behaviour
+
+    defaults = Behaviour()
+    user_dir, shared_dir = defaults.user_dir, defaults.shared_dir
+    if paths.config_file().exists():
+        try:
+            from trinity.config import expand_behaviour_paths, load_config
+
+            behaviour = expand_behaviour_paths(load_config(None)).surface.behaviour
+            user_dir, shared_dir = behaviour.user_dir, behaviour.shared_dir
+        except Exception:
+            # A broken config must not block `trinity install`; the
+            # defaults still describe the paths apply will actually use.
+            _log.warning(
+                "unit_sandbox_paths_fallback",
+                hint="config could not be read; unit uses the default paths",
+            )
+    from trinity.config import _expand
+
+    return _expand(user_dir), _expand(shared_dir)
 
 
 def install(
@@ -175,7 +244,15 @@ def install(
     # inherit anyway.
     home_dir = working_dir or str(paths.invoking_user_home() or Path.home())
 
-    svc_text = render_service({"trinity_bin": bin_path, "home_dir": home_dir})
+    sandbox_user_dir, sandbox_shared_dir = _sandbox_paths()
+    svc_text = render_service(
+        {
+            "trinity_bin": bin_path,
+            "home_dir": home_dir,
+            "user_dir": sandbox_user_dir,
+            "shared_dir": sandbox_shared_dir,
+        }
+    )
     tmr_text = render_wake_timer() if wake_system else render_timer()
 
     svc = target_dir / "trinity-pull.service"

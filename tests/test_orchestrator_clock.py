@@ -26,6 +26,7 @@ from trinity.theme.qmllint import QmlLintResult
 
 def _make_config(tmp_path: Path, clock_enabled: bool = True) -> Config:
     from trinity.schema import ClockPosition, ThemeTokens
+
     return Config(
         surface=Surface(
             source=Source(provider="solid", options=SourceOptions()),
@@ -37,7 +38,7 @@ def _make_config(tmp_path: Path, clock_enabled: bool = True) -> Config:
                 clock_position=ClockPosition(
                     enabled=clock_enabled,
                     alignment="top_left",
-                )
+                ),
             ),
             behaviour=Behaviour(
                 shared_dir=str(tmp_path / "shared"),
@@ -58,6 +59,7 @@ def test_orchestrator_clock_position_lands(
     monkeypatch.setattr(paths, "templates_dir", lambda: templates)
 
     from trinity.backends import sddm_fork
+
     sddm_fork.VENDOR_BREEZE_DIR.mkdir(parents=True, exist_ok=True)
 
     login_qml_content = """\
@@ -85,6 +87,7 @@ Item {
 
     # Stub provider fetch and verify image
     from trinity.providers import FetchedImage
+
     fake_img = FetchedImage(
         data=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
         content_type="image/png",
@@ -105,8 +108,7 @@ Item {
 
     # Assert plan reports success
     assert any(
-        "QML clock 'sddm_login': clock_position: applied" in line
-        for line in plan
+        "QML clock 'sddm_login': clock_position: applied" in line for line in plan
     )
 
     # Assert alignment landed in the fork theme directory
@@ -124,6 +126,7 @@ def test_orchestrator_clock_position_qmllint_revert(
     monkeypatch.setattr(paths, "templates_dir", lambda: templates)
 
     from trinity.backends import sddm_fork
+
     sddm_fork.VENDOR_BREEZE_DIR.mkdir(parents=True, exist_ok=True)
 
     login_qml_content = """\
@@ -151,6 +154,7 @@ Item {
 
     # Stub provider fetch and verify image
     from trinity.providers import FetchedImage
+
     fake_img = FetchedImage(
         data=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
         content_type="image/png",

@@ -37,13 +37,20 @@ func writeJSON(w http.ResponseWriter, v apiResponse) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// readOnlySubcommands may be reached with GET. Everything else requires
+// POST. Deny-by-default: the previous check named the two state-changing
+// subcommands explicitly, so any future one added through handleSimple
+// would silently have been GET-able.
+var readOnlySubcommands = map[string]bool{
+	"status": true,
+	"doctor": true,
+}
+
 // handleSimple runs a trinity subcommand with the given args and returns
 // its stdout.
 func handleSimple(args ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Enforce POST on state-changing operations
-		subcmd := args[0]
-		if (subcmd == "apply" || subcmd == "restore") && r.Method != http.MethodPost {
+		if !readOnlySubcommands[args[0]] && r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
@@ -102,19 +109,26 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, apiResponse{Entries: entries})
 }
 
-// openBrowser attempts to open the default web browser to the given URL.
-// Uses xdg-open on Linux, open on macOS, and cmd /c start on Windows.
+// openBrowser opens the default web browser at the given URL. Only the
+// opener for the running OS is tried — the previous version fired all
+// three unconditionally, so a Linux box also spawned `open` and
+// `cmd /c start`. The first opener that starts wins.
 func openBrowser(rawURL string) {
-	// We don't need shell=True here — xdg-open takes a single argument.
-	// Try common openers; ignore all errors.
-	openers := [][]string{
-		{"xdg-open", rawURL},
-		{"open", rawURL},
-		{"cmd", "/c", "start", "", rawURL},
+	var openers [][]string
+	switch runtime.GOOS {
+	case "darwin":
+		openers = [][]string{{"open", rawURL}}
+	case "windows":
+		openers = [][]string{{"cmd", "/c", "start", "", rawURL}}
+	default:
+		openers = [][]string{{"xdg-open", rawURL}, {"gio", "open", rawURL}}
 	}
 	for _, opener := range openers {
-		_ = exec.Command(opener[0], opener[1:]...).Start()
+		if err := exec.Command(opener[0], opener[1:]...).Start(); err == nil {
+			return
+		}
 	}
+	log.Printf("could not launch a browser; open %s manually", rawURL)
 }
 
 func hostValidationMiddleware(allowedPort string, next http.Handler) http.Handler {
@@ -176,10 +190,23 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		html := string(indexHTML)
 		tokenScript := fmt.Sprintf("<script>window.bearerToken = %q;</script>", bearerToken)
+		if !strings.Contains(html, "<head>") {
+			// Fail loudly rather than serving a page whose fetches will
+			// all 401: the token is injected by string splice, so a
+			// reformatted index.html would otherwise break silently.
+			http.Error(w, "frontend template is missing <head>", http.StatusInternalServerError)
+			log.Printf("frontend/index.html has no <head>; cannot inject the auth token")
+			return
+		}
 		html = strings.Replace(html, "<head>", "<head>"+tokenScript, 1)
 
 		targetFetch := "const resp = await fetch(endpoint, { method: 'POST' });"
 		replacedFetch := "const resp = await fetch(endpoint, { method: 'POST', headers: { 'Authorization': 'Bearer ' + window.bearerToken } });"
+		if !strings.Contains(html, targetFetch) {
+			http.Error(w, "frontend template does not match the expected fetch call", http.StatusInternalServerError)
+			log.Printf("frontend/index.html fetch call has changed; auth header not injected")
+			return
+		}
 		html = strings.Replace(html, targetFetch, replacedFetch, 1)
 
 		_, _ = w.Write([]byte(html))
@@ -199,7 +226,9 @@ func main() {
 	addr := listener.Addr().String()
 	urlStr := "http://" + addr + "/"
 
-	log.Printf("Trinity GUI Bearer Token: %s", bearerToken)
+	// Never log the token itself: stdout goes to the journal, and anyone
+	// who can read it could then drive the API. The page receives it
+	// inline; nothing else needs it.
 	log.Printf("Trinity GUI listening on %s", urlStr)
 
 	server := &http.Server{

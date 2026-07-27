@@ -431,16 +431,44 @@ The patcher detects whether the clock is inside a layout (`ColumnLayout`,
 QML (`Layout.alignment` vs `anchors`). Existing dynamic bindings (`visible`,
 `opacity`) are always preserved.
 
+The injected properties are wrapped in
+`// @trinity:clock-position:start` / `:end` marker comments, so re-applying
+replaces the block rather than appending a second copy, and setting
+`enabled = false` removes it on the next `apply`.
+
+**Not every clock is repositionable.** When the vendor QML already
+positions the clock on an axis you are targeting — Plasma 6.7's
+`LockScreenUi.qml` anchors its clock with
+`anchors.horizontalCenter` — trinity declines and says so:
+
+```text
+QML clock 'plasma_lockscreen_ui': clock_position: skipped — 'clock' is
+already positioned by the vendor with anchors.horizontalCenter, and a
+second anchor on the same axis is a Qt error.
+```
+
+This is deliberate. A second anchor on the same axis is a duplicate
+binding, which makes the QML engine refuse to load the component and
+drops the lock screen to the built-in blue locker. Declining is the
+safe outcome; the rest of the apply is unaffected.
+
 ### Reversibility
 
 Every write is recorded in an append-only JSONL manifest with content hashes
 and pre-image snapshots. `trinity restore` replays inverse operations
 newest-first. Design principles throughout:
 
-- **No shell scripts** — 100% Python with a full test suite.
-- **Atomic I/O** — temp-then-replace with `fsync`.
+- **No shell scripts in the apply path** — 100% Python with a full test
+  suite. (The one generated shell script is the optional NetworkManager
+  dispatcher installed by `--wake-network`.)
+- **Atomic I/O** — temp-then-replace with `fsync`, preserving the
+  destination's mode.
 - **Idempotent** — re-running produces the same state, no duplicates.
-- **Reversible** — every write is tracked.
+  Every QML edit is delimited by marker comments so a re-patch replaces
+  the previous one; `tests/test_realqml.py` asserts this against the
+  vendor QML installed on the host, not only synthetic fixtures.
+- **Reversible** — every write is tracked, and a restore puts back the
+  original owner and mode as well as the original bytes.
 
 ---
 
@@ -454,10 +482,21 @@ All network providers share one hardened HTTP layer (`providers/builtin/_http.py
           ∧ redirects ≤ 5  ∧  |metadata| ≤ 5 MiB  ∧  |image| ≤ 50 MiB
 ```
 
+The size caps are enforced **while streaming** — the transfer is aborted
+the moment the threshold is passed, so a chunked response that declares no
+`Content-Length` cannot allocate without bound.
+
+Credential-bearing headers (`Authorization`, `Cookie`, `X-Api-Key`, …) are
+sent only to the metadata endpoint you configured. They are stripped from
+the image request, because the image URL comes *out of* the metadata
+document — forwarding them would let whoever controls that document choose
+where your API key gets sent.
+
 - Feed XML is parsed with **defusedxml**: entity expansion (billion laughs), external entities (XXE), and DTD retrieval are rejected outright.
 - Every downloaded image is **decoded and re-encoded with Pillow** before use — invalid files are rejected and metadata (EXIF) is stripped.
 - The `file` provider only reads from allow-listed roots (`~/Pictures`, `~/Wallpapers`, the system wallpaper dirs, `$TRINITY_SHARED_DIR`).
-- The systemd service runs sandboxed (`ProtectSystem=strict`, `PrivateTmp`, seccomp filters, restricted address families).
+- The systemd service runs sandboxed (`ProtectSystem=strict`, `PrivateTmp`, seccomp filters, restricted address families). `ProtectHome=` is deliberately **not** set: it is a no-op for user units on the target platform, and were it effective it would make `/run/user` read-only and break the session-bus connection the live wallpaper apply depends on.
+- `trinity restore` is ownership- and permission-neutral. It puts back each file's original owner and mode, so reverting under `sudo` never hands an unprivileged user a file that SDDM reads as root.
 - Third-party providers are a supply-chain surface: they run as your user. Only install ones you trust.
 
 ---
@@ -559,6 +598,23 @@ running the whole pytest suite in the sandbox — no network, no
 writable system paths — which is also the strictest test-isolation
 check available.
 
+> [!WARNING]
+> **`trinity apply` is not sandboxed by redirecting `HOME`.**
+> The desktop backend writes the config file *and* makes a live
+> `evaluateScript` D-Bus call to the running plasmashell. That call
+> ignores `HOME` / `XDG_*` and applies to your **real session**, so a
+> non-dry-run apply against a throwaway config will paint that config's
+> wallpaper onto your actual desktop.
+>
+> To exercise a non-default config safely, use one of:
+> ```sh
+> trinity apply --dry-run                      # writes nothing
+> DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null trinity apply   # D-Bus call soft-fails
+> ```
+> or monkeypatch `trinity.backends._kconfig.evaluate_wallpaper_script`.
+> The test suite does the latter via an autouse fixture; ad-hoc manual
+> runs get no such protection. This bit the 0.3.2 release verification.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full quality gates and
 PR process.
 
@@ -567,13 +623,27 @@ PR process.
 ## 🖥️ Optional GUI
 
 A minimal Go-based GUI is available in `gui/`. It wraps trinity CLI
-commands via a local HTTP server (no external dependencies, no Electron).
+commands via a loopback HTTP server and renders them in a native
+WebKitGTK window (no Electron), falling back to the system browser on a
+headless session.
 
 ```bash
 cd gui
-go build -o trinity-gui .
-./trinity-gui          # opens browser to local server
+make build            # not `go build` — see below
+./trinity-gui         # native window; --help style flags are not used
+
+make install          # ~/.local/bin + a KDE .desktop launcher
 ```
+
+Build dependencies: `golang-go`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`,
+`pkg-config`. Use `make build` rather than a bare `go build`: KDE Neon and
+Ubuntu 24.04 ship only `webkit2gtk-4.1` while `webview_go`'s cgo directive
+asks for `4.0`, so the Makefile puts the shim in `gui/packaging/pkgconfig`
+on `PKG_CONFIG_PATH`.
+
+The API is loopback-only and requires a per-process bearer token, which is
+injected into the page and never logged. `/api/*` validates the `Host`
+header and requires POST for anything that changes state.
 
 See [gui/README.md](gui/README.md) for details.
 

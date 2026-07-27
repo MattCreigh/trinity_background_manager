@@ -192,3 +192,24 @@ def test_password_character_accepts_valid_chars() -> None:
         )
         cfg = config.load_config_from_string(toml)
         assert cfg.surface.fonts.password_character == char
+
+
+def test_toml_literal_refuses_non_finite_floats() -> None:
+    """L21: repr() emits inf/nan, which tomllib then refuses to read.
+
+    dump_config would have written a config that load_config rejects.
+    """
+    from trinity.config import _toml_literal
+
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="non-finite"):
+            _toml_literal(bad)
+
+
+def test_toml_literal_renders_bools_before_ints() -> None:
+    """bool is a subclass of int; True must render as `true`, not `1`."""
+    from trinity.config import _toml_literal
+
+    assert _toml_literal(True) == "true"
+    assert _toml_literal(False) == "false"
+    assert _toml_literal(1) == "1"

@@ -174,7 +174,7 @@ def _install_excepthook() -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=None,
     help="Path to config file (default: ~/.config/trinity/config.toml).",
 )
@@ -291,7 +291,6 @@ def apply(
     if (
         not dry_run
         and applied_something
-        and not any("login wallpaper updated" in line for line in plan)
         and not any("login" in line.lower() for line in plan)
     ):
         click.echo(
@@ -440,7 +439,7 @@ def config() -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def config_show(config_path: Path | None) -> None:
@@ -455,7 +454,7 @@ def config_show(config_path: Path | None) -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def config_validate(config_path: Path | None) -> None:
@@ -609,12 +608,19 @@ def provider_info(name: str) -> None:
             schema_cls = get_provider_options_schema(pm, name)
             if schema_cls is not None:
                 click.echo("options:")
+                from pydantic_core import PydanticUndefined
+
                 for field_name, field in schema_cls.model_fields.items():
                     type_name = getattr(
                         field.annotation, "__name__", str(field.annotation)
                     )
+                    # A required field's default is PydanticUndefined, not
+                    # None — testing "is not None" printed the sentinel's
+                    # repr to the user instead of "(required)".
                     default = (
-                        field.default if field.default is not None else "(required)"
+                        "(required)"
+                        if field.is_required() or field.default is PydanticUndefined
+                        else field.default
                     )
                     desc = field.description or ""
                     click.echo(
@@ -786,8 +792,11 @@ def migrate_from_shell(dry_run: bool) -> None:
         surface=Surface(
             source=Source(
                 provider="bing",
-                options=SourceOptions.model_construct(
-                    mkt="en-US", resolution="1920x1080"
+                # model_validate, not model_construct: writing a
+                # starter config that its own loader would reject is the
+                # opposite of helpful for a migration command.
+                options=SourceOptions.model_validate(
+                    {"mkt": "en-US", "resolution": "1920x1080"}
                 ),
             ),
             fonts=Fonts(),
@@ -819,7 +828,7 @@ def migrate_from_shell(dry_run: bool) -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(exists=True, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
 )
 def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
@@ -854,6 +863,7 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
         ) from exc
 
     from trinity.providers import get_provider_options_schema, make_plugin_manager
+
     pm = make_plugin_manager()
     schema = get_provider_options_schema(pm, cfg.surface.source.provider)
     if schema is None or "index" not in schema.model_fields:
@@ -863,8 +873,13 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
             status=EXIT_USAGE,
         )
 
-    # Determine the target offset.
-    user_dir = Path(cfg.surface.behaviour.user_dir).expanduser()
+    # Determine the target offset. Resolve user_dir the same way `apply`
+    # does (expand_behaviour_paths, not a bare expanduser) so a `$VAR` in
+    # the path points at the same directory for both commands.
+    from trinity.config import expand_behaviour_paths
+
+    expanded = expand_behaviour_paths(cfg)
+    user_dir = Path(expanded.surface.behaviour.user_dir)
     state_file = user_dir / STATE_FILENAME
     prior_state = load(state_file)
     current_offset = prior_state.temporal_offset if prior_state else 0
@@ -876,18 +891,23 @@ def cycle(offset: int | None, dry_run: bool, config_path: Path | None) -> None:
     click.echo(f"cycle: offset {target_offset} (was {current_offset})")
 
     from trinity.backends.base import BackendError
+    from trinity.orchestrator import _apply_lock, _noop_lock
     from trinity.providers import ProviderError
 
     manifest = Manifest()
-    try:
-        plan = apply_to_surfaces(
-            cfg,
-            manifest=manifest,
-            dry_run=dry_run,
-            temporal_offset=target_offset,
-        )
-    except (ProviderError, BackendError) as exc:
-        raise CLIError(str(exc)) from exc
+    # Same inter-process lock `apply` takes: a manual cycle can otherwise
+    # interleave manifest and shared-file writes with the hourly timer.
+    lock_cm = _apply_lock(user_dir) if not dry_run else _noop_lock()
+    with lock_cm:
+        try:
+            plan = apply_to_surfaces(
+                cfg,
+                manifest=manifest,
+                dry_run=dry_run,
+                temporal_offset=target_offset,
+            )
+        except (ProviderError, BackendError) as exc:
+            raise CLIError(str(exc)) from exc
     for line in plan:
         click.echo(line)
 
@@ -1063,6 +1083,25 @@ def uninstall(yes: bool) -> None:
     if removed:
         # Forget the deleted units so systemd doesn't keep stale state.
         systemd.systemctl("daemon-reload")
+
+    # The --wake-network dispatcher lives outside the user unit dir and is
+    # not manifest-tracked, so neither the loop above nor `trinity restore`
+    # would ever remove it: an uninstalled trinity would keep being invoked
+    # on every network-up event.
+    from trinity.systemd.network_dispatcher import (
+        DISPATCHER_PATH,
+        uninstall_network_dispatcher_script,
+    )
+
+    if DISPATCHER_PATH.is_file():
+        if os.geteuid() != 0:
+            click.echo(
+                f"    {DISPATCHER_PATH} needs root to remove; "
+                "re-run with sudo to finish uninstalling",
+                err=True,
+            )
+        elif uninstall_network_dispatcher_script():
+            click.echo(f"    removed {DISPATCHER_PATH}")
 
 
 @main.command()
