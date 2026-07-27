@@ -65,18 +65,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
 
+      # Every step goes through the Makefile: webview_go's cgo directive
+      # asks for webkit2gtk-4.0, Ubuntu 24.04 ships only 4.1, and the
+      # Makefile puts the mapping shim on PKG_CONFIG_PATH. A bare
+      # `go vet` / `go test` / `go build` fails to resolve the package.
       - name: Vet
         working-directory: gui
-        run: go vet ./...
+        run: make vet
 
       - name: Test
         working-directory: gui
-        run: go test ./...
+        run: make test
 
       - name: Build
         working-directory: gui
-        # `make build` sets PKG_CONFIG_PATH so the webkit2gtk-4.0 -> 4.1
-        # shim applies; a bare `go build` fails on stock Ubuntu 24.04.
         run: make build
 
   build:
