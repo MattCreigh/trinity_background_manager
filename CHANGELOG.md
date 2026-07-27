@@ -44,9 +44,20 @@ runs the patchers against the vendor QML installed on the host.
 
 ### Testing
 
+- **The test suite no longer writes to real system paths.** `conftest` sandboxed the SDDM *fork* paths but not the login backend's vendor paths, and nineteen tests call `apply_to_surfaces(dry_run=False)` with the real backend list. `LoginBackend.apply()` therefore ran against the genuine `/usr/share/sddm/themes/breeze/theme.conf.user`; the audit host had a pytest `tmp_path` written into it, pointing the greeter at a directory that vanished when the test ended. It only *succeeded* because B2's chown had already handed that directory to the invoking user — on an intact system `_can_write` returns False and the backend raises, so the two defects masked each other and neither showed up as a failing test. An autouse fixture now redirects `_THEME_CONF_PATH`, `_THEME_CONF_USER_PATH`, `_PLASMALOGIN_CONF_DIR` and `_PLASMALOGIN_DROPIN` into `tmp_path`, and two guard tests assert no backend path resolves under `/usr` or `/etc` during a run. Verified by snapshotting all 37 files under the real SDDM, lockscreen and plasmalogin config directories before and after a full run: zero changes.
 - New `realqml` marker: the patchers run against the vendor QML installed on the host, skipping when it is absent. Synthetic-only fixtures are what let B1 ship.
 - CI gained a Go job (`go vet`, `go test`, `make build`). The GUI had shipped for two releases without CI ever compiling it.
 - Coverage floor raised 75% → 85% (currently 85.6%).
+
+### Known sharp edge
+
+`trinity apply` is **not** sandboxed by redirecting `HOME`/`XDG_*`. The desktop
+backend writes the config file *and* makes a live `evaluateScript` D-Bus call
+to the running plasmashell, which ignores those variables and applies to the
+real session. Verifying a non-default config therefore requires `--dry-run`,
+a stubbed `_kconfig.evaluate_wallpaper_script`, or a separate session — a
+redirected `HOME` alone will paint the test wallpaper onto the real desktop.
+This bit the 0.3.2 release verification itself.
 
 ## [0.3.1] — 2026-07-23
 

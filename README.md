@@ -598,6 +598,23 @@ running the whole pytest suite in the sandbox — no network, no
 writable system paths — which is also the strictest test-isolation
 check available.
 
+> [!WARNING]
+> **`trinity apply` is not sandboxed by redirecting `HOME`.**
+> The desktop backend writes the config file *and* makes a live
+> `evaluateScript` D-Bus call to the running plasmashell. That call
+> ignores `HOME` / `XDG_*` and applies to your **real session**, so a
+> non-dry-run apply against a throwaway config will paint that config's
+> wallpaper onto your actual desktop.
+>
+> To exercise a non-default config safely, use one of:
+> ```sh
+> trinity apply --dry-run                      # writes nothing
+> DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null trinity apply   # D-Bus call soft-fails
+> ```
+> or monkeypatch `trinity.backends._kconfig.evaluate_wallpaper_script`.
+> The test suite does the latter via an autouse fixture; ad-hoc manual
+> runs get no such protection. This bit the 0.3.2 release verification.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full quality gates and
 PR process.
 
