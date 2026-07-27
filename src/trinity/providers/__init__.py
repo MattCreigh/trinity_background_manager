@@ -276,19 +276,59 @@ def _call_probe(plugin: Any, options: dict[str, Any]) -> str | None:
     return cast("str | None", probe_fn(options))
 
 
+def _safe_name(plugin: Any) -> str | None:
+    """Name of ``plugin``, or ``None`` if it cannot supply one.
+
+    The entry-point loader isolates a plugin that fails to *import*, but
+    a plugin that imports and then omits (or raises from) a hook used to
+    take every provider down with it: ``get_provider`` walked the whole
+    registry calling ``trinity_provider_name``, so one malformed
+    third-party plugin made even the built-ins unreachable.
+    """
+    try:
+        return _call_name(plugin)
+    except Exception as exc:
+        from trinity.logging_setup import get_logger
+
+        get_logger(__name__).warning(
+            "provider_plugin_malformed",
+            plugin=type(plugin).__name__,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            hint="plugin does not implement trinity_provider_name; skipped",
+        )
+        return None
+
+
 def get_provider(pm: pluggy.PluginManager, name: str) -> Any:
     """Return the plugin whose ``trinity_provider_name`` matches ``name``."""
     for plugin in pm.get_plugins():
-        if _call_name(plugin) == name:
+        if _safe_name(plugin) == name:
             return plugin
     raise KeyError(f"no provider registered with name {name!r}")
 
 
 def list_providers(pm: pluggy.PluginManager) -> list[ProviderInfo]:
-    """Return metadata for every registered provider."""
+    """Return metadata for every registered provider.
+
+    Plugins that cannot describe themselves are skipped with a warning
+    rather than breaking the listing for everyone else.
+    """
     infos: list[ProviderInfo] = []
     for plugin in pm.get_plugins():
-        infos.append(_call_info(plugin))
+        if _safe_name(plugin) is None:
+            continue
+        try:
+            infos.append(_call_info(plugin))
+        except Exception as exc:
+            from trinity.logging_setup import get_logger
+
+            get_logger(__name__).warning(
+                "provider_info_failed",
+                plugin=type(plugin).__name__,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
     infos.sort(key=lambda i: (not i.builtin, i.name))
     return infos
 

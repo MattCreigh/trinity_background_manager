@@ -20,6 +20,12 @@ _PLASMALOGIN_DROPIN = _PLASMALOGIN_CONF_DIR / "trinity.conf"
 _DEFAULT_COMMENT = "# Written by Trinity — unified surface manager."
 
 
+# Per-process cache. The answer cannot change during a single apply, and
+# the uncached version was re-forking systemctl three to five times per
+# run (backend gate, dry-run plan, orchestrator fork gate, ...).
+_plasmalogin_active: bool | None = None
+
+
 def is_plasmalogin_active() -> bool:
     """Return True if plasmalogin is the currently active DM unit.
 
@@ -27,18 +33,40 @@ def is_plasmalogin_active() -> bool:
     In this case, modifying SDDM Breeze configs is ignored, and we must
     write the greeter wallpaper configuration to /etc/plasmalogin.conf.d/
     instead.
+
+    Carries an explicit timeout like every other shell-out in the apply
+    path: a wedged systemctl/D-Bus would otherwise hang the run until the
+    unit's ``TimeoutStartSec=120`` killed it mid-write. A timeout is
+    treated as "not plasmalogin", which is the pre-existing default.
     """
+    global _plasmalogin_active
+    if _plasmalogin_active is not None:
+        return _plasmalogin_active
+
     systemctl = shutil.which("systemctl")
     if not systemctl:
+        _plasmalogin_active = False
         return False
     # is-active checks if the unit is loaded and running. --quiet suppresses
     # output; exit code 0 means active.
-    res = subprocess.run(
-        [systemctl, "is-active", "--quiet", "plasmalogin"],
-        check=False,
-        capture_output=True,
-    )
-    return res.returncode == 0
+    try:
+        res = subprocess.run(
+            [systemctl, "is-active", "--quiet", "plasmalogin"],
+            check=False,
+            capture_output=True,
+            timeout=5.0,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        _plasmalogin_active = False
+        return False
+    _plasmalogin_active = res.returncode == 0
+    return _plasmalogin_active
+
+
+def _reset_plasmalogin_cache_for_tests() -> None:
+    """Drop the memoised greeter probe (tests switch it per case)."""
+    global _plasmalogin_active
+    _plasmalogin_active = None
 
 
 class LoginBackend(Backend):
